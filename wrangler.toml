@@ -1,0 +1,26 @@
+name = "streamology-tile-proxy"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Replace with your own KV namespace id: `wrangler kv namespace create TILE_KV`
+[[kv_namespaces]]
+binding = "TILE_KV"
+id = "00000000000000000000000000000000"
+
+[vars]
+# Origin API base URL (placeholder). For local development use the mock origin,
+# e.g. http://127.0.0.1:8787 (see README).
+ORIGIN_BASE_URL = "https://api.example.com"
+
+# Optional overrides. When unset the origin's X-Tile-Freshness hint is used,
+# falling back to 14400 (4h) fresh / 86400 (24h) stale-if-error.
+# FRESH_SECONDS = "14400"
+# STALE_IF_ERROR_SECONDS = "86400"
+# JITTER_RATIO = "0.15"
+# ORIGIN_TIMEOUT_MS = "5000"
+# MAX_ORIGIN_CONCURRENCY = "20"
+# BACKOFF_SECONDS = "30"
+
+# The token is a secret, never a var:
+#   wrangler secret put ORIGIN_TOKEN
+# For `wrangler dev`, put ORIGIN_TOKEN=... in an untracked .dev.vars file.
