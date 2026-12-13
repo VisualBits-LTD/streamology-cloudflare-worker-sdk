@@ -32,6 +32,13 @@ describe('player mode: token handling', () => {
     expect(t.origin.calls).toHaveLength(0);
   });
 
+  it('accepts the "<id>|<secret>" token format', async () => {
+    const piped = '106|abcdefghijklmnopqrstuvwxyz0123456789ABCD';
+    const t = setup(() => new Response('{"data":{}}', { headers: { 'Content-Type': 'application/json' } }), { config: cfg() });
+    expect((await t.get(LIST, bearer(piped))).status).toBe(200);
+    expect(t.origin.calls[0]!.headers.Authorization).toBe(`Bearer ${piped}`);
+  });
+
   it('forwards the caller token, never another one', async () => {
     const t = setup(perToken, { config: cfg() });
     await t.get(LIST, bearer(TOKEN_A));

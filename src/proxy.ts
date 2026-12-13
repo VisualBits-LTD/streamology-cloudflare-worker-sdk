@@ -43,9 +43,9 @@ type CacheState = 'MISS' | 'FRESH' | 'REVALIDATED' | 'REPLACED' | 'STALE';
 
 const PASSTHROUGH_HEADERS = ['content-type', 'retry-after', 'www-authenticate'];
 
-// A bearer credential: token68 characters only, with a sane length. Anything else is rejected before any
-// origin call so malformed input cannot reach the origin or the cache.
-const TOKEN_PATTERN = /^[A-Za-z0-9\-._~+/]{16,512}={0,2}$/;
+// A bearer credential: token68 characters plus "|" (Streamology tokens are "<id>|<secret>"), with a sane
+// length. Anything else is rejected before any origin call so malformed input cannot reach the origin or the cache.
+const TOKEN_PATTERN = /^[A-Za-z0-9\-._~+/|]{16,512}={0,2}$/;
 const MAX_KNOWN_TOKENS = 10_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
