@@ -1,16 +1,21 @@
-name = "streamology-tile-proxy"
+name = "streamology-player-dev"
 main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
-# Replace with your own KV namespace id: `wrangler kv namespace create TILE_KV`
+# Keep variables set in the Cloudflare dashboard (ORIGIN_BASE_URL, AUTH_MODE, ALLOWED_ORIGINS, ...) across deploys.
+keep_vars = true
+workers_dev = false
+preview_urls = false
+
+# No id: wrangler creates and binds this KV namespace on the first deploy.
+# To use an existing one, add its id (`wrangler kv namespace create TILE_KV`).
 [[kv_namespaces]]
 binding = "TILE_KV"
-id = "00000000000000000000000000000000"
 
 [vars]
-# Origin API base URL (placeholder). For local development use the mock origin,
-# e.g. http://127.0.0.1:8787 (see README).
-ORIGIN_BASE_URL = "https://api.example.com"
+# Required: ORIGIN_BASE_URL (your API base URL). Set it in the Cloudflare dashboard, or here.
+# For local development put it in .dev.vars; use the mock origin, e.g. http://127.0.0.1:8787 (see README).
+# ORIGIN_BASE_URL = "https://api.example.com"
 
 # Optional overrides. When unset the origin's X-Tile-Freshness hint is used,
 # falling back to 14400 (4h) fresh / 86400 (24h) stale-if-error.
