@@ -19,6 +19,12 @@ export function parseFreshnessHint(header: string | null): FreshnessHint {
   return hint;
 }
 
+/** `max-age` from a Cache-Control header, if any. */
+export function parseCacheControlMaxAge(header: string | null): number | undefined {
+  const m = /(?:^|[\s,])max-age\s*=\s*"?(\d+)"?/i.exec(header ?? '');
+  return m ? Number(m[1]) : undefined;
+}
+
 /** Worker config overrides the origin hint; the hint overrides built-in defaults. */
 export function resolveLifetimes(
   hint: FreshnessHint,

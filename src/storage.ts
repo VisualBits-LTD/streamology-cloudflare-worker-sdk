@@ -14,6 +14,10 @@ export class KvTileStorage implements TileStorage {
     // as misses anyway, so the TTL only reclaims space.
     await this.kv.put(key, JSON.stringify(record), { expirationTtl: Math.max(60, Math.ceil(ttlSeconds)) });
   }
+
+  async delete(key: string): Promise<void> {
+    await this.kv.delete(key);
+  }
 }
 
 /** In-memory backend for tests and local experiments. */
@@ -30,5 +34,9 @@ export class MemoryTileStorage implements TileStorage {
   async put(key: string, record: TileRecord): Promise<void> {
     this.writes++;
     this.map.set(key, record);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.map.delete(key);
   }
 }

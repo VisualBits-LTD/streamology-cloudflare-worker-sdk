@@ -2,9 +2,18 @@
  * The explicit route allowlist. A request whose path is not an enabled route here is a 404;
  * nothing is proxied by prefix or pattern outside this table.
  */
-export type RouteId = 'streams.tiles' | 'locations.tiles' | 'streams.list' | 'locations.list' | 'clips.list' | 'player';
+import type { AuthMode } from './types';
 
-export type RouteKind = 'tile' | 'list' | 'player';
+export type RouteId =
+  | 'streams.tiles'
+  | 'locations.tiles'
+  | 'streams.list'
+  | 'locations.list'
+  | 'clips.list'
+  | 'player.config'
+  | 'layouts.list';
+
+export type RouteKind = 'tile' | 'list' | 'config';
 
 export interface RouteSpec {
   id: RouteId;
@@ -16,6 +25,12 @@ export interface RouteSpec {
   allowedValue?: (name: string, value: string) => boolean;
   /** The origin picks GeoJSON from `Accept: application/geo+json`. */
   geojsonAccept?: boolean;
+  /** Only served in `player` auth mode (the route is meaningless with a single server-held token). */
+  playerModeOnly?: boolean;
+  /** Lists are stored only with an ETag by default; set false for origins that send none. */
+  requireEtag?: boolean;
+  /** Take the fresh lifetime from the origin's `Cache-Control: max-age` when no worker override applies. */
+  honourCacheControl?: boolean;
 }
 
 const PAGING = ['page', 'results'];
@@ -62,18 +77,39 @@ export const ROUTES: readonly RouteSpec[] = [
         .filter(Boolean)
         .every((v) => v === 'drafts'),
   },
-  // Carries the project's plaintext embed token for privileged callers; see the README before enabling.
-  { id: 'player', kind: 'player', pattern: /^\/api\/v2\/player$/, allowedParams: () => false },
+  // The player's own remote configuration; Console sends `private, max-age=60` and an ETag.
+  {
+    id: 'player.config',
+    kind: 'config',
+    pattern: /^\/api\/v2\/player-config$/,
+    allowedParams: () => false,
+    playerModeOnly: true,
+    honourCacheControl: true,
+  },
+  // v1 layouts read: sends `public, max-age=N` and no ETag, so it is stored without one.
+  {
+    id: 'layouts.list',
+    kind: 'list',
+    pattern: /^\/api\/v1\/streaming\/layouts$/,
+    allowedParams: () => false,
+    playerModeOnly: true,
+    requireEtag: false,
+    honourCacheControl: true,
+  },
 ];
 
 export const ALL_ROUTE_IDS: readonly RouteId[] = ROUTES.map((r) => r.id);
 
-/** Routes served when `ENABLED_ROUTES` is unset. `player` is opt-in only. */
-export const DEFAULT_ENABLED_ROUTES: ReadonlySet<RouteId> = new Set(ALL_ROUTE_IDS.filter((id) => id !== 'player'));
+/** Routes served when `ENABLED_ROUTES` is unset: player-only routes are on only in player mode. */
+export function defaultEnabledRoutes(mode: AuthMode = 'origin'): ReadonlySet<RouteId> {
+  return new Set(ROUTES.filter((r) => mode === 'player' || !r.playerModeOnly).map((r) => r.id));
+}
+
+export const DEFAULT_ENABLED_ROUTES: ReadonlySet<RouteId> = defaultEnabledRoutes('origin');
 
 /** Parses a comma-separated list; throws on unknown ids so a typo cannot silently widen or narrow the allowlist. */
-export function parseEnabledRoutes(value: string | undefined): ReadonlySet<RouteId> {
-  if (value === undefined || value.trim() === '') return DEFAULT_ENABLED_ROUTES;
+export function parseEnabledRoutes(value: string | undefined, mode: AuthMode = 'origin'): ReadonlySet<RouteId> {
+  if (value === undefined || value.trim() === '') return defaultEnabledRoutes(mode);
   const out = new Set<RouteId>();
   for (const raw of value.split(',')) {
     const id = raw.trim();
@@ -84,8 +120,8 @@ export function parseEnabledRoutes(value: string | undefined): ReadonlySet<Route
   return out;
 }
 
-export function matchRoute(pathname: string, enabled: ReadonlySet<RouteId>): RouteSpec | null {
-  return ROUTES.find((r) => enabled.has(r.id) && r.pattern.test(pathname)) ?? null;
+export function matchRoute(pathname: string, enabled: ReadonlySet<RouteId>, mode: AuthMode = 'origin'): RouteSpec | null {
+  return ROUTES.find((r) => enabled.has(r.id) && (mode === 'player' || !r.playerModeOnly) && r.pattern.test(pathname)) ?? null;
 }
 
 const CREDENTIAL_PARAMS = new Set(['token', 'access_token', 'api_key', 'apikey', 'key', 'authorization']);

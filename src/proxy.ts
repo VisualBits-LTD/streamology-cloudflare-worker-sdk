@@ -1,13 +1,20 @@
-import { buildCacheKey, normalizePath, normalizeQuery, resolveFormat, resolveRouteFormat } from './cache-key';
-import { jitteredLifetimeMs, parseFreshnessHint, resolveLifetimes } from './freshness';
-import { DEFAULT_ENABLED_ROUTES, matchRoute, queryAllowed, type RouteSpec } from './routes';
-import { DEFAULT_PLAYER_FRESH_SECONDS, type Logger, TileConfig, TileRecord, TileStorage } from './types';
+import { buildCacheKey, hashToken, normalizePath, normalizeQuery, resolveFormat, resolveRouteFormat } from './cache-key';
+import { jitteredLifetimeMs, parseCacheControlMaxAge, parseFreshnessHint, resolveLifetimes } from './freshness';
+import { defaultEnabledRoutes, matchRoute, queryAllowed, type RouteSpec } from './routes';
+import {
+  DEFAULT_MAX_NEW_TOKENS_PER_SECOND,
+  DEFAULT_PLAYER_CONFIG_FRESH_SECONDS,
+  type Logger,
+  TileConfig,
+  TileRecord,
+  TileStorage,
+} from './types';
 
 export interface ProxyDeps {
   storage: TileStorage;
   config: TileConfig;
-  /** Secret bearer token for the origin. Only ever used in the Authorization header. */
-  token: string;
+  /** Origin mode only: the server-held bearer token. Only ever used in the Authorization header. */
+  token?: string;
   fetch?: typeof fetch;
   now?: () => number;
   random?: () => number;
@@ -20,9 +27,59 @@ type Outcome =
   | { type: 'failed'; status: number }
   | { type: 'capped' };
 
+interface FetchContext {
+  key: string;
+  url: URL;
+  accept: string | null;
+  spec: RouteSpec;
+  /** Player mode only: forwarded to the origin, never stored, logged or keyed. */
+  token?: string;
+  tokenHash?: string;
+  /** An entry exists in storage (possibly past its stale window); an origin rejection removes it. */
+  hadEntry: boolean;
+}
+
 type CacheState = 'MISS' | 'FRESH' | 'REVALIDATED' | 'REPLACED' | 'STALE';
 
 const PASSTHROUGH_HEADERS = ['content-type', 'retry-after', 'www-authenticate'];
+
+// A bearer credential: token68 characters only, with a sane length. Anything else is rejected before any
+// origin call so malformed input cannot reach the origin or the cache.
+const TOKEN_PATTERN = /^[A-Za-z0-9\-._~+/]{16,512}={0,2}$/;
+const MAX_KNOWN_TOKENS = 10_000;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Finds a project UUID in a player-config body. The exact field is not final in the origin's contract, so a
+ * few likely shapes are accepted; only a well-formed UUID is ever returned.
+ */
+export function extractProjectUuid(body: string): string | undefined {
+  let doc: unknown;
+  try {
+    doc = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  const obj = (v: unknown): Record<string, unknown> | undefined => (v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined);
+  const root = obj(doc);
+  const data = obj(root?.data) ?? root;
+  const candidates = [
+    data?.project_uuid,
+    data?.project_id,
+    data?.projectUuid,
+    data?.projectId,
+    obj(data?.project)?.uuid,
+    obj(data?.project)?.id,
+    obj(obj(data?.player)?.project)?.uuid,
+    obj(data?.player)?.project_id,
+  ];
+  return candidates.find((c): c is string => typeof c === 'string' && UUID.test(c));
+}
+
+function bearerToken(header: string | null): string | undefined {
+  const m = /^Bearer ([^\s]+)$/i.exec(header ?? '');
+  return m && TOKEN_PATTERN.test(m[1]!) ? m[1] : undefined;
+}
 
 /**
  * Stateful per-isolate proxy. Keep one instance per isolate so in-flight
@@ -32,8 +89,25 @@ export class TileProxy {
   private readonly inflight = new Map<string, Promise<Outcome>>();
   private readonly backoffUntil = new Map<string, number>();
   private activeFetches = 0;
+  // Token hashes the origin has accepted in this isolate, and the project each resolved to. Hashes only.
+  private readonly knownTokens = new Map<string, string | undefined>();
+  private newTokenWindow = { second: 0, count: 0 };
 
-  constructor(private readonly deps: ProxyDeps) {}
+  constructor(private readonly deps: ProxyDeps) {
+    if (this.mode === 'origin' && !deps.token) throw new Error('origin auth mode requires a token');
+  }
+
+  private get mode() {
+    return this.deps.config.authMode ?? 'origin';
+  }
+
+  /**
+   * Project UUID last seen for a player token via player-config, if this isolate has seen it. Reserved for a
+   * later phase (per-user layouts); nothing in the Worker acts on it yet.
+   */
+  async projectUuidFor(token: string): Promise<string | undefined> {
+    return this.knownTokens.get(await hashToken(token));
+  }
 
   private now(): number {
     return (this.deps.now ?? Date.now)();
@@ -44,36 +118,70 @@ export class TileProxy {
   }
 
   async handle(request: Request): Promise<Response> {
+    const origin = request.headers.get('Origin');
+    const allowed = this.deps.config.allowedOrigins ?? [];
+    const allowOrigin = origin === null ? undefined : allowed.includes('*') ? '*' : allowed.includes(origin) ? origin : null;
+    // A browser Origin that is not on the allowlist is refused outright, so other sites cannot drive traffic.
+    if (allowOrigin === null) return this.withCors(problem(403, 'origin_not_allowed'), undefined);
+    if (request.method === 'OPTIONS') {
+      return this.withCors(new Response(null, { status: 204, headers: { Allow: 'GET, OPTIONS' } }), allowOrigin, true);
+    }
+    return this.withCors(await this.serve(request), allowOrigin);
+  }
+
+  /** CORS plus the Vary list that keeps shared caches from mixing origins or tokens. */
+  private withCors(res: Response, allowOrigin: string | undefined, preflight = false): Response {
+    const headers = new Headers(res.headers);
+    const vary = ['Origin', ...(this.mode === 'player' ? ['Authorization', 'Accept'] : [])];
+    headers.set('Vary', vary.join(', '));
+    if (allowOrigin) {
+      headers.set('Access-Control-Allow-Origin', allowOrigin);
+      headers.set('Access-Control-Expose-Headers', 'ETag, X-Tile-Freshness, X-Tile-Cache, Retry-After');
+      if (preflight) {
+        headers.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
+        headers.set('Access-Control-Allow-Headers', 'Authorization, If-None-Match, Accept');
+        headers.set('Access-Control-Max-Age', '3600');
+      }
+    }
+    return new Response(res.body, { status: res.status, headers });
+  }
+
+  private async serve(request: Request): Promise<Response> {
     if (request.method !== 'GET') {
-      return problem(405, 'method_not_allowed', { Allow: 'GET' });
+      return problem(405, 'method_not_allowed', { Allow: 'GET, OPTIONS' });
     }
     const url = new URL(request.url);
     const { config } = this.deps;
-    const spec = matchRoute(normalizePath(url.pathname), config.enabledRoutes ?? DEFAULT_ENABLED_ROUTES);
+    const spec = matchRoute(normalizePath(url.pathname), config.enabledRoutes ?? defaultEnabledRoutes(this.mode), this.mode);
     if (!spec) {
       return problem(404, 'not_found');
     }
-    // The client's own Authorization is never forwarded; it is only compared with the optional gate token.
-    if (config.clientToken && !(await bearerMatches(request.headers.get('Authorization'), config.clientToken))) {
+    let token: string | undefined;
+    let tokenHash: string | undefined;
+    if (this.mode === 'player') {
+      // The player's own token is forwarded to the origin, so it must look like a credential first.
+      token = bearerToken(request.headers.get('Authorization'));
+      if (!token) return problem(401, 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
+      tokenHash = await hashToken(token);
+    } else if (config.clientToken && !(await bearerMatches(request.headers.get('Authorization'), config.clientToken))) {
+      // Origin mode: the client's Authorization is never forwarded; it is only compared with the optional gate token.
       return problem(401, 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
-    }
-    // The player document can carry a credential, so it is never served from an ungated worker.
-    if (spec.kind === 'player' && !config.clientToken) {
-      return problem(403, 'player_requires_client_token');
     }
     if (!queryAllowed(spec, url)) {
       return problem(400, 'unsupported_query_parameter');
     }
 
     const accept = request.headers.get('Accept');
-    const key = await buildCacheKey(url, accept, spec, config.cachePrefix);
+    const key = await buildCacheKey(url, accept, spec, config.cachePrefix, tokenHash);
     const now = this.now();
     const record = await this.deps.storage.get(key);
     const clientEtag = request.headers.get('If-None-Match');
+    const ctx: FetchContext = { key, url, accept, spec, token, tokenHash, hadEntry: record !== null };
 
     if (record && now < record.staleUntil) {
       if (now < record.expiresAt) {
         this.log('tile', { state: 'FRESH' });
+        this.noteProject(tokenHash, record);
         return recordResponse(record, 'FRESH', clientEtag);
       }
       // EXPIRED: while backing off, skip the origin entirely and serve stale.
@@ -81,9 +189,10 @@ export class TileProxy {
         this.log('tile', { state: 'STALE', reason: 'backoff' });
         return recordResponse(record, 'STALE', clientEtag);
       }
-      const outcome = await this.refresh(key, url, accept, spec, record);
+      const outcome = await this.refresh(ctx, record);
       switch (outcome.type) {
         case 'stored':
+          this.noteProject(tokenHash, outcome.record);
           return recordResponse(outcome.record, outcome.via === '304' ? 'REVALIDATED' : 'REPLACED', clientEtag);
         case 'passthrough':
           // Includes 401/403: never serve a stale copy for an auth failure.
@@ -94,10 +203,16 @@ export class TileProxy {
       }
     }
 
-    // MISS, or past staleUntil (treated as a miss).
-    const outcome = await this.refresh(key, url, accept, spec, undefined);
+    // MISS, or past staleUntil (treated as a miss). A token never seen before is rate limited so a flood of
+    // junk tokens cannot turn into a flood of origin calls.
+    if (tokenHash && !this.knownTokens.has(tokenHash) && !this.admitNewToken(now)) {
+      this.log('tile', { state: 'NEW_TOKEN_LIMITED' });
+      return problem(429, 'too_many_new_tokens', { 'Retry-After': '1' });
+    }
+    const outcome = await this.refresh(ctx, undefined);
     switch (outcome.type) {
       case 'stored':
+        this.noteProject(tokenHash, outcome.record);
         return recordResponse(outcome.record, 'MISS', clientEtag);
       case 'passthrough':
         return passthrough(outcome);
@@ -108,22 +223,37 @@ export class TileProxy {
     }
   }
 
-  /** Coalesces concurrent refreshes of the same key within this isolate. */
-  private refresh(key: string, url: URL, accept: string | null, spec: RouteSpec, existing?: TileRecord): Promise<Outcome> {
-    const pending = this.inflight.get(key);
+  /** Admits at most `maxNewTokensPerSecond` previously unseen tokens per wall-clock second in this isolate. */
+  private admitNewToken(now: number): boolean {
+    const second = Math.floor(now / 1000);
+    if (this.newTokenWindow.second !== second) this.newTokenWindow = { second, count: 0 };
+    const cap = this.deps.config.maxNewTokensPerSecond ?? DEFAULT_MAX_NEW_TOKENS_PER_SECOND;
+    return ++this.newTokenWindow.count <= cap;
+  }
+
+  private markKnown(tokenHash: string | undefined, record?: TileRecord): void {
+    if (!tokenHash) return;
+    const project = record?.projectUuid ?? this.knownTokens.get(tokenHash);
+    this.knownTokens.delete(tokenHash);
+    this.knownTokens.set(tokenHash, project);
+    if (this.knownTokens.size > MAX_KNOWN_TOKENS) this.knownTokens.delete(this.knownTokens.keys().next().value!);
+  }
+
+  private noteProject(tokenHash: string | undefined, record: TileRecord): void {
+    if (tokenHash && record.projectUuid) this.markKnown(tokenHash, record);
+  }
+
+  /** Coalesces concurrent refreshes of the same key (which includes the token hash) within this isolate. */
+  private refresh(ctx: FetchContext, existing?: TileRecord): Promise<Outcome> {
+    const pending = this.inflight.get(ctx.key);
     if (pending) return pending;
-    const run = this.fetchAndPersist(key, url, accept, spec, existing).finally(() => this.inflight.delete(key));
-    this.inflight.set(key, run);
+    const run = this.fetchAndPersist(ctx, existing).finally(() => this.inflight.delete(ctx.key));
+    this.inflight.set(ctx.key, run);
     return run;
   }
 
-  private async fetchAndPersist(
-    key: string,
-    url: URL,
-    accept: string | null,
-    spec: RouteSpec,
-    existing?: TileRecord,
-  ): Promise<Outcome> {
+  private async fetchAndPersist(ctx: FetchContext, existing?: TileRecord): Promise<Outcome> {
+    const { key, spec, tokenHash } = ctx;
     const { config } = this.deps;
     if (this.activeFetches >= config.maxOriginConcurrency) {
       this.log('tile', { state: 'CAPPED' });
@@ -134,7 +264,7 @@ export class TileProxy {
     let response: Response | undefined;
     let body = '';
     try {
-      response = await this.fetchOrigin(url, accept, spec, existing?.etag);
+      response = await this.fetchOrigin(ctx, existing?.etag);
       // Read the body inside the guarded block so a mid-stream failure is a failure, not a throw.
       if (response.status !== 304) body = await response.text();
     } catch {
@@ -150,7 +280,7 @@ export class TileProxy {
       const etag = response.headers.get('ETag');
       // Lists must be revalidatable and not marked uncacheable by the origin (e.g. responses carrying
       // signed URLs or served after a cache-backend failure). Those are relayed once and never stored.
-      if (spec.kind !== 'tile' && (/\bno-store\b/i.test(response.headers.get('Cache-Control') ?? '') || (spec.kind === 'list' && !etag))) {
+      if (spec.kind !== 'tile' && (/\bno-store\b/i.test(response.headers.get('Cache-Control') ?? '') || (spec.kind === 'list' && spec.requireEtag !== false && !etag))) {
         this.log('tile', { state: 'UNCACHEABLE' });
         this.backoffUntil.delete(key);
         const out = toPassthrough(response, body);
@@ -158,7 +288,9 @@ export class TileProxy {
         return out;
       }
       const record = this.buildRecord(response, body, etag ?? '', now, spec);
-      await this.persist(key, record, etag === null);
+      // Only a 200 from the origin is ever stored, so junk or revoked tokens never create entries.
+      await this.persist(key, record, etag === null && spec.requireEtag !== false);
+      this.markKnown(tokenHash, record);
       this.backoffUntil.delete(key);
       return { type: 'stored', record, via: '200' };
     }
@@ -166,6 +298,7 @@ export class TileProxy {
     if (response && status === 304 && existing) {
       const record = this.timed(existing, response, now, spec);
       await this.persist(key, record, false);
+      this.markKnown(tokenHash, record);
       this.backoffUntil.delete(key);
       return { type: 'stored', record, via: '304' };
     }
@@ -179,13 +312,20 @@ export class TileProxy {
       return { type: 'failed', status };
     }
 
-    // Other 4xx (401/403/404/422...): pass through, never store, never serve stale.
+    // Other 4xx (401/403/404/422...): pass through, never store, never serve stale, and drop any entry that
+    // this token+key held (a revoked token must not keep being served once the origin has said so).
     this.log('tile', { state: 'ORIGIN_REJECTED', status });
-    return toPassthrough(response!, body);
+    if (tokenHash && (status === 401 || status === 403)) this.knownTokens.delete(tokenHash);
+    if (existing || ctx.hadEntry) await this.drop(key);
+    // In player mode the origin's body is replaced, so nothing the origin echoes can reach another party.
+    return toPassthrough(response!, body, this.mode === 'player');
   }
 
-  private async fetchOrigin(url: URL, accept: string | null, spec: RouteSpec, etag?: string): Promise<Response> {
-    const { config, token } = this.deps;
+  private async fetchOrigin(ctx: FetchContext, etag?: string): Promise<Response> {
+    const { url, accept, spec } = ctx;
+    const { config } = this.deps;
+    // Player mode forwards the caller's own token; origin mode uses the server-held one.
+    const token = this.mode === 'player' ? ctx.token : this.deps.token;
     const target = new URL(normalizePath(url.pathname), ensureSlashless(config.originBaseUrl));
     const query = normalizeQuery(url);
     target.search = query;
@@ -212,14 +352,20 @@ export class TileProxy {
 
   private buildRecord(response: Response, body: string, etag: string, now: number, spec: RouteSpec): TileRecord {
     return this.timed(
-      { body, etag, contentType: response.headers.get('Content-Type') ?? 'application/json', fetchedAt: now },
+      {
+        body,
+        etag,
+        contentType: response.headers.get('Content-Type') ?? 'application/json',
+        fetchedAt: now,
+        projectUuid: spec.kind === 'config' ? extractProjectUuid(body) : undefined,
+      },
       response,
       now,
       spec,
     );
   }
 
-  /** Applies the route's lifetimes. Player data gets a short lifetime and is never served stale. */
+  /** Applies the route's lifetimes. Player config gets a short lifetime and is never served stale. */
   private timed(
     base: Pick<TileRecord, 'body' | 'etag' | 'contentType'> & Partial<TileRecord>,
     response: Response,
@@ -227,15 +373,16 @@ export class TileProxy {
     spec: RouteSpec,
   ): TileRecord {
     const { config } = this.deps;
-    if (spec.kind === 'player') {
-      const record = this.withTimes(base, config.playerFreshSeconds ?? DEFAULT_PLAYER_FRESH_SECONDS, 0, now);
-      return { ...record, staleUntil: record.expiresAt };
+    const hint = parseFreshnessHint(response.headers.get('X-Tile-Freshness'));
+    if (spec.honourCacheControl && hint.maxAge === undefined) {
+      hint.maxAge = parseCacheControlMaxAge(response.headers.get('Cache-Control'));
     }
-    const { freshSeconds, staleIfErrorSeconds } = resolveLifetimes(
-      parseFreshnessHint(response.headers.get('X-Tile-Freshness')),
-      config,
-      spec.kind,
-    );
+    if (spec.kind === 'config') {
+      const fresh = config.playerConfigFreshSeconds ?? hint.maxAge ?? DEFAULT_PLAYER_CONFIG_FRESH_SECONDS;
+      const record = this.withTimes(base, fresh, 0, now);
+      return { ...record, staleUntil: record.expiresAt, ...(base.projectUuid ? { projectUuid: base.projectUuid } : {}) };
+    }
+    const { freshSeconds, staleIfErrorSeconds } = resolveLifetimes(hint, config, spec.kind === 'list' ? 'list' : 'tile');
     return this.withTimes(base, freshSeconds, staleIfErrorSeconds, now);
   }
 
@@ -250,7 +397,23 @@ export class TileProxy {
     const expiresAt = now + jitteredLifetimeMs(freshSeconds, config.jitterRatio, random);
     // staleUntil never precedes expiresAt, even with stale-if-error=0 and positive jitter.
     const staleUntil = Math.max(expiresAt, now + freshSeconds * 1000 + staleIfErrorSeconds * 1000);
-    return { body: base.body, etag: base.etag, contentType: base.contentType, fetchedAt: now, expiresAt, staleUntil };
+    return {
+      body: base.body,
+      etag: base.etag,
+      contentType: base.contentType,
+      fetchedAt: now,
+      expiresAt,
+      staleUntil,
+      ...(base.projectUuid ? { projectUuid: base.projectUuid } : {}),
+    };
+  }
+
+  private async drop(key: string): Promise<void> {
+    try {
+      await this.deps.storage.delete?.(key);
+    } catch {
+      this.log('tile', { warning: 'storage_delete_failed' });
+    }
   }
 
   private async persist(key: string, record: TileRecord, missingEtag: boolean): Promise<void> {
@@ -284,11 +447,15 @@ function ensureSlashless(base: string): string {
   return base.replace(/\/+$/, '') + '/';
 }
 
-function toPassthrough(response: Response, body: string): Extract<Outcome, { type: 'passthrough' }> {
+function toPassthrough(response: Response, body: string, sanitize = false): Extract<Outcome, { type: 'passthrough' }> {
   const headers: Record<string, string> = {};
   for (const name of PASSTHROUGH_HEADERS) {
     const value = response.headers.get(name);
     if (value) headers[name] = value;
+  }
+  if (sanitize) {
+    headers['content-type'] = 'application/problem+json';
+    body = JSON.stringify({ type: 'about:blank', status: response.status, code: 'origin_rejected' });
   }
   return { type: 'passthrough', status: response.status, body, headers };
 }

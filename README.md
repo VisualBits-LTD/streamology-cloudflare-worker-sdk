@@ -16,7 +16,8 @@ your visitors' traffic does not turn into origin traffic.
 | `streams.list` | `GET /api/v2/streams` | on |
 | `locations.list` | `GET /api/v2/locations` | on |
 | `clips.list` | `GET /api/v2/clips` | on |
-| `player` | `GET /api/v2/player` | **off** (opt-in, see below) |
+| `player.config` | `GET /api/v2/player-config` | player mode only |
+| `layouts.list` | `GET /api/v1/streaming/layouts` | player mode only |
 
 The allowlist is explicit: any other path returns 404 and non-GET returns 405. Narrow or
 widen it with `ENABLED_ROUTES`, a comma-separated list of route ids (for example
@@ -45,38 +46,77 @@ Equivalent requests that differ textually (e.g. `page=1` vs. no `page`) use sepa
 - `Link` headers are never forwarded and bodies are not rewritten. The origin's v2 list
   bodies carry paging as `meta` numbers, not absolute URLs.
 
-### One deployment = one project token
+### Auth modes
 
-List content depends on the project (and permissions) behind `ORIGIN_TOKEN`. Cache keys never
-contain a token, and the Worker never forwards a client's `Authorization` to the origin, so a
-client cannot read another project's data through it. Consequences:
+Set `AUTH_MODE` to choose how the Worker authenticates to the origin.
+
+**`origin` (default): one deployment = one token.** The Worker uses the secret `ORIGIN_TOKEN` for every
+request and never forwards a client's `Authorization`. Content depends on the project behind that token.
 
 - Deploy one Worker (and one KV namespace) per project token.
 - If you point a deployment at a different project's token, use a new KV namespace or change
   `CACHE_PREFIX`; otherwise old entries from the previous project are served until they age out.
-- By default the Worker does not authenticate clients: anyone who can reach it can read
-  what its token can read (disabled streams, clip names, drafts...). Set the secret
-  `CLIENT_TOKEN` to require `Authorization: Bearer <CLIENT_TOKEN>` on every request, or put your own
-  access control in front. Keep that value out of browser code that you do not want to expose.
-- Lists are returned the same for every caller of one token, so sharing entries between clients
-  is correct.
+- By default the Worker does not authenticate clients: anyone who can reach it can read what its token can
+  read. Set the secret `CLIENT_TOKEN` to require `Authorization: Bearer <CLIENT_TOKEN>`, or put your own
+  access control in front. Keep that value out of browser code you do not want to expose.
+- `player.config` and `layouts.list` are not served in this mode (404).
 
-### Player (`player`, opt-in)
+**`player`: browsers bring their own token.** A player in a browser holds only its own embed token (a
+read-only credential that is public by design, because it ships in the page) and calls the Worker, which
+**forwards that token** to the origin. `ORIGIN_TOKEN` and `CLIENT_TOKEN` must not be set (the Worker answers
+500 if they are). All seven routes are on by default.
 
-`GET /api/v2/player` returns the project's player document, which includes the plaintext embed
-token when the origin token has the `player_embed` permission, and a rotation takes effect on the
-origin immediately. It is therefore off by default and cached conservatively when enabled:
-it is only served when `CLIENT_TOKEN` is set (otherwise 403), it takes no query parameters, it is
-cached for `PLAYER_FRESH_SECONDS` (default 60) and **never served stale**, and `no-store` responses are not
-stored. Prefer an origin token without `player_embed` for this Worker. `PATCH` and token rotation are not proxied.
+- Requests without a well-formed `Authorization: Bearer <token>` get `401` before any origin call. Tokens in
+  the query string are ignored.
+- Cache entries are isolated per token. The key contains a SHA-256 of the token (hex, first 128 bits), never
+  the token: `list:v1:t-<hash>:json:/api/v2/locations`. In-flight coalescing is per token as well. A token never
+  appears in a key, stored record, log line or error body. Origin 4xx bodies are replaced with a generic
+  problem document in this mode.
+- Only a `200` from the origin is stored; `401`, `403`, `404` and every other non-200 are relayed and never stored,
+  so random tokens cannot fill KV. Previously unseen tokens are also rate limited per isolate
+  (`MAX_NEW_TOKENS_PER_SECOND`, default 20): beyond that the Worker answers `429` with `Retry-After: 1` without
+  calling the origin.
+- **Revocation:** a revoked token keeps being served from cache until its entry expires (60 seconds for
+  `player.config`, the list lifetime for lists, which is hours by default). When the origin answers `401`/`403`
+  on a refresh, the response is passed through, no stale copy is served, and that token's entry is deleted. Lower
+  `LIST_FRESH_SECONDS` if that window is too long for you.
+- `player.config` (`GET /api/v2/player-config`, no query parameters): the player's remote configuration. The
+  fresh lifetime is `PLAYER_CONFIG_FRESH_SECONDS` if set, else the origin's `Cache-Control: max-age`, else 60
+  seconds, and it is never served stale. The Worker also parses a project UUID from the response (it looks for
+  `project_uuid` / `project_id` in a few likely places and only accepts a well-formed UUID), stores it with the
+  entry and exposes it as `proxy.projectUuidFor(token)` for later work. Nothing uses it yet, and there is no
+  per-user layout storage.
+- `layouts.list` (`GET /api/v1/streaming/layouts`, no query parameters): the origin sends `public, max-age=N` and
+  no ETag. It is stored without an ETag; the lifetime is the list lifetime (`LIST_FRESH_SECONDS`, else
+  `FRESH_SECONDS`), else the origin's `max-age`, else 4 hours.
+- Other routes keep their lifetimes (4 hours by default; `X-Tile-Freshness` for tiles).
+
+### Browser access (CORS)
+
+The Worker is called cross-origin from your sites, so it answers `OPTIONS` preflights itself (no origin call) and
+adds CORS headers to every response:
+
+- `ALLOWED_ORIGINS` is a comma-separated list of exact origins (for example `https://www.example.com`), or `*`.
+  The default is empty: no browser origin is allowed. A request carrying a browser `Origin` that is not listed gets
+  `403`, with no origin call. (`Origin` is easy to forge outside browsers, so this is a guard against other
+  websites, not authentication.)
+- Allowed responses carry `Access-Control-Allow-Origin` (the matching origin, or `*`),
+  `Access-Control-Allow-Headers: Authorization, If-None-Match, Accept`, `Access-Control-Allow-Methods: GET, OPTIONS`,
+  `Access-Control-Max-Age: 3600` on preflights, and `Access-Control-Expose-Headers: ETag, X-Tile-Freshness,
+  X-Tile-Cache, Retry-After`. No credentials header is sent.
+- `Vary: Origin` is always set, plus `Authorization, Accept` in player mode.
+- The browser gets the `ETag` and a `304` for a matching `If-None-Match` (when the origin supplied an ETag; layouts
+  have none). Responses are `Cache-Control: private, no-cache`, so browsers revalidate with the Worker each time.
+  The Worker does not forward `X-Tile-Freshness` to browsers yet, though it is listed as exposed.
 
 ## Setup
 
 ```sh
 npm install
 npx wrangler kv namespace create TILE_KV     # put the id in wrangler.toml
-npx wrangler secret put ORIGIN_TOKEN         # your API token; never commit it
+npx wrangler secret put ORIGIN_TOKEN         # origin mode only: your API token; never commit it
 # set ORIGIN_BASE_URL in wrangler.toml (placeholder: https://api.example.com)
+# player mode instead: set AUTH_MODE = "player" and ALLOWED_ORIGINS in wrangler.toml; no ORIGIN_TOKEN
 npx wrangler deploy
 ```
 
@@ -84,7 +124,10 @@ npx wrangler deploy
 
 | Name | Kind | Default | Meaning |
 | --- | --- | --- | --- |
-| `ORIGIN_TOKEN` | secret | required | Bearer token sent to the origin |
+| `AUTH_MODE` | var | `origin` | `origin` or `player` (see above) |
+| `ORIGIN_TOKEN` | secret | required in origin mode | Bearer token sent to the origin; must be unset in player mode |
+| `ALLOWED_ORIGINS` | var | none | Browser origins allowed (comma-separated, or `*`) |
+| `MAX_NEW_TOKENS_PER_SECOND` | var | 20 | Player mode: unseen tokens sent to the origin per second per isolate |
 | `ORIGIN_BASE_URL` | var | required | Origin base URL |
 | `FRESH_SECONDS` | var | origin hint, else 14400 | Fresh lifetime; overrides the hint |
 | `STALE_IF_ERROR_SECONDS` | var | origin hint, else 86400 | How long stale data may be served on origin errors |
@@ -92,12 +135,12 @@ npx wrangler deploy
 | `ORIGIN_TIMEOUT_MS` | var | 5000 | Origin request timeout |
 | `MAX_ORIGIN_CONCURRENCY` | var | 20 | Per-isolate cap on simultaneous origin fetches |
 | `BACKOFF_SECONDS` | var | 30 | Per-isolate pause on origin calls after a failure |
-| `ENABLED_ROUTES` | var | all but `player` | Route allowlist (see above) |
+| `ENABLED_ROUTES` | var | by mode | Route allowlist (see above) |
 | `LIST_FRESH_SECONDS` | var | `FRESH_SECONDS`, else 14400 | Fresh lifetime for list routes |
 | `LIST_STALE_IF_ERROR_SECONDS` | var | `STALE_IF_ERROR_SECONDS`, else 86400 | Stale-if-error window for list routes |
-| `PLAYER_FRESH_SECONDS` | var | 60 | Player lifetime (no stale serving) |
+| `PLAYER_CONFIG_FRESH_SECONDS` | var | origin max-age, else 60 | `player.config` lifetime (no stale serving) |
 | `CACHE_PREFIX` | var | none | Non-secret label prepended to every key |
-| `CLIENT_TOKEN` | secret | none | If set, clients must send it as a bearer token |
+| `CLIENT_TOKEN` | secret | none | Origin mode only: if set, clients must send it as a bearer token |
 
 The origin may send `X-Tile-Freshness: max-age=N, stale-if-error=M` as a hint. Worker
 config overrides it.
@@ -121,30 +164,32 @@ Concurrent requests for the same key in one isolate share a single origin call.
 
 ### Cache key
 
-`tile:v1:<format>:<path>?<sorted query>` for tiles and `list:v1:...` / `player:v1:...` for the other routes, with an optional `<CACHE_PREFIX>:` in front. JSON and GeoJSON are cached separately; the
+`tile:v1:<format>:<path>?<sorted query>` for tiles and `list:v1:...` / `config:v1:...` for the other routes, with an optional `<CACHE_PREFIX>:` in front. In player mode a `t-<token hash>:` segment follows the family. JSON and GeoJSON are cached separately; the
 format comes from the `format` query parameter, else the `Accept` header. Credential-like
 query parameters (`token`, `access_token`, `api_key`, `key`, ...) are dropped. Keys longer
 than 400 characters are hashed.
 
 ### Security
 
-The token is only read from the secret binding and sent in the `Authorization` header to
-the origin. It is not part of any cache key, stored record, or log line (covered by tests).
-Responses are `Cache-Control: private, no-cache`; set `CLIENT_TOKEN` or add your own access control
+The token (the secret `ORIGIN_TOKEN`, or in player mode the caller's own token) is only sent in the
+`Authorization` header to the origin. It is not part of any cache key, stored record, or log line (covered by tests).
+Responses are `Cache-Control: private, no-cache`; in origin mode set `CLIENT_TOKEN` or add your own access control
 in front of the Worker if the data must not be public.
 
 ## Local development with the mock origin
 
 ```sh
-npm run mock-origin                    # http://127.0.0.1:8790, token "local-dev-token"
+npm run mock-origin                    # http://127.0.0.1:8790, tokens "local-dev-token" and "second-dev-token"
 printf 'ORIGIN_TOKEN=local-dev-token\n' > .dev.vars
 npx wrangler dev --var ORIGIN_BASE_URL:http://127.0.0.1:8790
 curl -i http://localhost:8787/api/v2/streams/tiles/3/1/2   # wrangler serves on :8787 by default
 ```
 
-Mock options: `MOCK_PORT`, `MOCK_TOKEN`, `MOCK_FRESHNESS`, `MOCK_SLOW_MS`. Admin endpoints:
+Mock options: `MOCK_PORT`, `MOCK_TOKENS` (or `MOCK_TOKEN`), `MOCK_FRESHNESS`, `MOCK_SLOW_MS`. Admin endpoints:
 `POST /__admin/bump` (new ETag), `POST /__admin/mode?m=ok|500|429|slow|drop`,
-`GET /__admin/stats`, `POST /__admin/reset`. To target a local Console instead, set
+`GET /__admin/stats`, `POST /__admin/reset`. `MOCK_TOKENS` takes a comma-separated list (each token is a
+different player for `player-config`). For player mode run `npx wrangler dev --var ORIGIN_BASE_URL:http://127.0.0.1:8790
+--var AUTH_MODE:player` without `ORIGIN_TOKEN` in `.dev.vars` and send `Authorization: Bearer local-dev-token`. To target a local Console instead, set
 `ORIGIN_BASE_URL` to its URL and `ORIGIN_TOKEN` to a token it issued.
 
 ## Tests
@@ -177,7 +222,11 @@ These are not verified and should not be relied on until measured on a real acco
 - Coalescing, backoff, and the concurrency cap are per isolate, not global.
 - Bodies are stored as text; binary tile formats are unsupported.
 - No R2 backend, no purge endpoint.
-- Tile responses are stored even when the origin sends no ETag or `no-store`; list and player responses are not.
+- Tile responses are stored even when the origin sends no ETag or `no-store`; list (except layouts) and config responses are not.
 - Cached lists can be older than the origin's own view by up to the fresh lifetime; there is no purge.
 - Whether 401/403 may ever serve stale data is an open policy question; today it never does.
+- Player mode has not been verified against a real Console: the `player-config` project UUID field name, the
+  v1 layouts response, the accepted token format (16-512 token characters) and the origin's CORS interplay are
+  assumptions.
+- The new-token cap is per isolate, so the effective global rate scales with the number of isolates.
 - The `X-Tile-Freshness` header is a proposal and may change.

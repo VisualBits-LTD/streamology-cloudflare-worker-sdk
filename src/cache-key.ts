@@ -46,14 +46,30 @@ export function resolveRouteFormat(spec: RouteSpec | undefined, url: URL, accept
 }
 
 /**
- * Cache key = prefix + route family + format + normalized path + sorted query. JSON and GeoJSON are
- * cached separately. The token is never an input; `prefix` is an operator-chosen, non-secret label.
+ * Short, non-reversible identifier for a player token: SHA-256, hex, truncated to 128 bits. It is the only
+ * form of a token that may appear in a storage key, coalescing key or in-memory map.
  */
-export async function buildCacheKey(url: URL, accept: string | null, spec?: RouteSpec, prefix = ''): Promise<string> {
+export async function hashToken(token: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+  return [...new Uint8Array(digest)].slice(0, 16).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Cache key = prefix + route family + format + normalized path + sorted query. JSON and GeoJSON are
+ * cached separately. A token is never an input; in player mode `tokenHash` (see `hashToken`) isolates entries
+ * per token. `prefix` is an operator-chosen, non-secret label.
+ */
+export async function buildCacheKey(
+  url: URL,
+  accept: string | null,
+  spec?: RouteSpec,
+  prefix = '',
+  tokenHash?: string,
+): Promise<string> {
   const format = resolveRouteFormat(spec, url, accept);
   const query = normalizeQuery(url);
   const family = spec && spec.kind !== 'tile' ? `${spec.kind}:v1` : 'tile:v1';
-  const head = `${prefix ? `${prefix}:` : ''}${family}:${format}:`;
+  const head = `${prefix ? `${prefix}:` : ''}${family}:${tokenHash ? `t-${tokenHash}:` : ''}${format}:`;
   const key = `${head}${normalizePath(url.pathname)}${query ? `?${query}` : ''}`;
   if (key.length <= MAX_KEY_LENGTH) return key;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));

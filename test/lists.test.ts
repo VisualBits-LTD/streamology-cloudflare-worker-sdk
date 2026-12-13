@@ -127,18 +127,20 @@ describe('route-specific behaviour', () => {
 
   it('enforces the allowlist: other paths 404, disabled routes 404', async () => {
     const t = setup(() => listResponse(), { config: { enabledRoutes: parseEnabledRoutes('streams.list') } });
-    for (const u of ['/api/v2/streams/12', '/api/v2/clips', '/api/v2/locations', '/api/v2/streams/tiles/1/1/1', '/api/v2/player', '/api/v1/streams']) {
+    for (const u of ['/api/v2/streams/12', '/api/v2/clips', '/api/v2/locations', '/api/v2/streams/tiles/1/1/1', '/api/v2/player', '/api/v2/player-config', '/api/v1/streams']) {
       expect((await t.get(W + u)).status).toBe(404);
     }
     expect((await t.get(`${W}/api/v2/streams`)).status).toBe(200);
     expect(t.origin.calls).toHaveLength(1);
   });
 
-  it('parses ENABLED_ROUTES strictly and keeps player opt-in', () => {
-    expect(matchRoute('/api/v2/player', parseEnabledRoutes(undefined))).toBeNull();
-    expect(matchRoute('/api/v2/player', parseEnabledRoutes('player'))?.id).toBe('player');
+  it('parses ENABLED_ROUTES strictly; /api/v2/player is gone and player-only routes need player mode', () => {
+    expect(matchRoute('/api/v2/player', parseEnabledRoutes(undefined, 'player'), 'player')).toBeNull();
+    expect(() => parseEnabledRoutes('player')).toThrow();
     expect(() => parseEnabledRoutes('streams.lst')).toThrow();
-    expect(ROUTES.length).toBe(6);
+    expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'))).toBeNull();
+    expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'), 'player')?.id).toBe('player.config');
+    expect(ROUTES.length).toBe(7);
   });
 
   it('prefix separates keys and the token never appears in one', async () => {
@@ -161,34 +163,5 @@ describe('client gate', () => {
     const t = setup(() => listResponse());
     await t.get(`${W}/api/v2/locations`, { Authorization: 'Bearer someone-elses-token' });
     expect(t.origin.calls[0]!.headers.Authorization).toBe(`Bearer ${TOKEN}`);
-  });
-});
-
-describe('player (opt-in)', () => {
-  const cfg = { enabledRoutes: parseEnabledRoutes('player'), clientToken: 'client-secret' };
-  const auth = { Authorization: 'Bearer client-secret' };
-  const player = () => new Response('{"data":{"token":"x"}}', { headers: { 'Content-Type': 'application/json' } });
-
-  it('refuses to serve without a client token', async () => {
-    const t = setup(player, { config: { enabledRoutes: parseEnabledRoutes('player') } });
-    expect((await t.get(`${W}/api/v2/player`)).status).toBe(403);
-    expect(t.origin.calls).toHaveLength(0);
-  });
-
-  it('caches briefly (60s) and never serves stale', async () => {
-    let n = 0;
-    const t = setup(() => (++n === 1 ? player() : new Response('x', { status: 503 })), { config: cfg });
-    expect((await t.get(`${W}/api/v2/player`, auth)).headers.get('X-Tile-Cache')).toBe('MISS');
-    t.clock.t += 30_000;
-    expect((await t.get(`${W}/api/v2/player`, auth)).headers.get('X-Tile-Cache')).toBe('FRESH');
-    t.clock.t += 31_000;
-    expect((await t.get(`${W}/api/v2/player`, auth)).status).toBe(502);
-  });
-
-  it('does not store no-store responses and rejects query parameters', async () => {
-    const t = setup(() => new Response('{}', { headers: { 'Cache-Control': 'no-store' } }), { config: cfg });
-    await t.get(`${W}/api/v2/player`, auth);
-    expect(t.storage.map.size).toBe(0);
-    expect((await t.get(`${W}/api/v2/player?x=1`, auth)).status).toBe(400);
   });
 });
