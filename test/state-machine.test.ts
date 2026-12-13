@@ -167,7 +167,7 @@ describe('state machine', () => {
 
   it('rejects non-tile paths and non-GET methods without calling the origin', async () => {
     const t = setup(() => tileResponse());
-    expect((await t.get('https://worker.test/api/v2/streams')).status).toBe(404);
+    expect((await t.get('https://worker.test/api/v2/streams/123')).status).toBe(404);
     expect((await t.proxy.handle(new Request(TILE_URL, { method: 'POST' }))).status).toBe(405);
     expect(t.origin.calls).toHaveLength(0);
   });

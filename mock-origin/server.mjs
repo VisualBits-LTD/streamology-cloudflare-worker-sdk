@@ -1,6 +1,7 @@
 // Tiny local stand-in for the tile API, for exercising the Worker with `wrangler dev`.
 // Not a real implementation of the service: it only mimics the contract the Worker depends on
-// (bearer auth, ETag / If-None-Match, X-Tile-Freshness, JSON vs GeoJSON).
+// (bearer auth, ETag / If-None-Match, X-Tile-Freshness on tiles, JSON vs GeoJSON), plus the v2 list
+// endpoints (streams, locations, clips) and the player document.
 //
 //   node mock-origin/server.mjs
 //   MOCK_PORT=8790 MOCK_TOKEN=local-dev-token MOCK_FRESHNESS="max-age=30, stale-if-error=300" node mock-origin/server.mjs
@@ -18,6 +19,8 @@ const token = process.env.MOCK_TOKEN ?? 'local-dev-token';
 const freshness = process.env.MOCK_FRESHNESS ?? 'max-age=30, stale-if-error=300';
 const slowMs = Number(process.env.MOCK_SLOW_MS ?? 8000);
 
+const LIST = /^\/api\/v2\/(streams|locations|clips)$/;
+const PLAYER = '/api/v2/player';
 const TILE = /^\/api\/v2\/(streams|locations)\/tiles\/(\d+)\/(\d+)\/(\d+)$/;
 
 let version = 1;
@@ -56,8 +59,10 @@ createServer(async (req, res) => {
     return send(res, 200, JSON.stringify({ version, mode, stats }), { 'Content-Type': 'application/json' });
   }
 
+  const listMatch = LIST.exec(url.pathname);
+  const isPlayer = url.pathname === PLAYER;
   const match = TILE.exec(url.pathname);
-  if (req.method !== 'GET' || !match) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
+  if (req.method !== 'GET' || !(match || listMatch || isPlayer)) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
 
   stats.total++;
   if (req.headers.authorization !== `Bearer ${token}`) {
@@ -70,6 +75,37 @@ createServer(async (req, res) => {
   if (mode === '500' || mode === '429') {
     stats.errors++;
     return send(res, Number(mode), `{"status":${mode}}`, { 'Content-Type': 'application/problem+json', ...(mode === '429' ? { 'Retry-After': '5' } : {}) });
+  }
+
+  // Lists mimic the real v2 lists: no X-Tile-Freshness, strong ETag, `{data, meta}` body, GeoJSON only for
+  // streams via Accept, and uncacheable (no ETag) responses for include=syndicated / include=media.
+  if (listMatch || isPlayer) {
+    const kind = isPlayer ? 'player' : listMatch[1];
+    const page = Number(url.searchParams.get('page') ?? 1);
+    const per = Number(url.searchParams.get('results') ?? 50);
+    const geo = kind === 'streams' && (req.headers.accept ?? '').includes('application/geo+json');
+    const items = Array.from({ length: 3 }, (_, i) => ({ id: i + 1 + (page - 1) * per, name: `${kind}-${i + 1}`, version }));
+    const body = isPlayer
+      ? JSON.stringify({ data: { default_layout_id: null, token: null, has_token: false, version } })
+      : geo
+        ? JSON.stringify({ type: 'FeatureCollection', features: [], meta: { current_page: page, per_page: per, total: 3, last_page: 1 } })
+        : JSON.stringify({ data: items, meta: { current_page: page, per_page: per, total: 3, last_page: 1 } });
+    const ctype = geo ? 'application/geo+json' : 'application/json';
+    const uncacheable = isPlayer || url.searchParams.get('include')?.match(/syndicated|media/);
+    const vary = { Vary: 'Authorization, Accept, Accept-Encoding' };
+    if (uncacheable) {
+      stats.ok200++;
+      return send(res, 200, body, { 'Content-Type': ctype, 'Cache-Control': 'private, no-store', ...vary });
+    }
+    const etag = etagFor(`${ctype}${url.search}${body}`);
+    const headers = { ETag: etag, 'Cache-Control': 'private, no-cache', ...vary };
+    const inm = (req.headers['if-none-match'] ?? '').split(',').map((t) => t.trim().replace(/^W\//, ''));
+    if (inm.includes(etag)) {
+      stats.notModified304++;
+      return send(res, 304, null, headers);
+    }
+    stats.ok200++;
+    return send(res, 200, body, { ...headers, 'Content-Type': ctype });
   }
 
   const [, kind, z, x, y] = match;

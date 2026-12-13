@@ -1,4 +1,5 @@
 import { TileProxy } from './proxy';
+import { parseEnabledRoutes } from './routes';
 import { KvTileStorage } from './storage';
 import {
   DEFAULT_FRESH_SECONDS,
@@ -24,6 +25,15 @@ export interface Env {
   ORIGIN_TIMEOUT_MS?: string;
   MAX_ORIGIN_CONCURRENCY?: string;
   BACKOFF_SECONDS?: string;
+  /** Comma-separated route ids; default is every route except `player`. */
+  ENABLED_ROUTES?: string;
+  LIST_FRESH_SECONDS?: string;
+  LIST_STALE_IF_ERROR_SECONDS?: string;
+  PLAYER_FRESH_SECONDS?: string;
+  /** Non-secret key label; change it when ORIGIN_TOKEN is switched to another project. */
+  CACHE_PREFIX?: string;
+  /** Optional secret: when set, clients must send `Authorization: Bearer <CLIENT_TOKEN>`. */
+  CLIENT_TOKEN?: string;
 }
 
 function num(value: string | undefined): number | undefined {
@@ -43,6 +53,12 @@ export function configFromEnv(env: Env): TileConfig {
     originTimeoutMs: num(env.ORIGIN_TIMEOUT_MS) ?? 5000,
     maxOriginConcurrency: num(env.MAX_ORIGIN_CONCURRENCY) ?? 20,
     backoffSeconds: num(env.BACKOFF_SECONDS) ?? 30,
+    enabledRoutes: parseEnabledRoutes(env.ENABLED_ROUTES),
+    listFreshSeconds: num(env.LIST_FRESH_SECONDS),
+    listStaleIfErrorSeconds: num(env.LIST_STALE_IF_ERROR_SECONDS),
+    playerFreshSeconds: num(env.PLAYER_FRESH_SECONDS),
+    cachePrefix: env.CACHE_PREFIX || undefined,
+    clientToken: env.CLIENT_TOKEN || undefined,
   };
 }
 

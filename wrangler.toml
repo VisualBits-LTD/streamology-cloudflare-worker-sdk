@@ -20,7 +20,16 @@ ORIGIN_BASE_URL = "https://api.example.com"
 # ORIGIN_TIMEOUT_MS = "5000"
 # MAX_ORIGIN_CONCURRENCY = "20"
 # BACKOFF_SECONDS = "30"
+# Route allowlist (default: every route except "player"):
+# ENABLED_ROUTES = "streams.tiles,locations.tiles,streams.list,locations.list,clips.list"
+# LIST_FRESH_SECONDS = "14400"
+# LIST_STALE_IF_ERROR_SECONDS = "86400"
+# PLAYER_FRESH_SECONDS = "60"
+# Change when ORIGIN_TOKEN is moved to a different project (or use a new KV namespace):
+# CACHE_PREFIX = "project-a"
 
 # The token is a secret, never a var:
 #   wrangler secret put ORIGIN_TOKEN
+# Optional gate for clients (required to enable the player route):
+#   wrangler secret put CLIENT_TOKEN
 # For `wrangler dev`, put ORIGIN_TOKEN=... in an untracked .dev.vars file.

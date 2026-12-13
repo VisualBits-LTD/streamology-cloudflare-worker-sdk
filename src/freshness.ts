@@ -23,10 +23,16 @@ export function parseFreshnessHint(header: string | null): FreshnessHint {
 export function resolveLifetimes(
   hint: FreshnessHint,
   config: TileConfig,
+  kind: 'tile' | 'list' = 'tile',
 ): { freshSeconds: number; staleIfErrorSeconds: number } {
+  const list = kind === 'list';
   return {
-    freshSeconds: config.freshSeconds ?? hint.maxAge ?? config.defaultFreshSeconds,
-    staleIfErrorSeconds: config.staleIfErrorSeconds ?? hint.staleIfError ?? config.defaultStaleIfErrorSeconds,
+    freshSeconds: (list ? config.listFreshSeconds : undefined) ?? config.freshSeconds ?? hint.maxAge ?? config.defaultFreshSeconds,
+    staleIfErrorSeconds:
+      (list ? config.listStaleIfErrorSeconds : undefined) ??
+      config.staleIfErrorSeconds ??
+      hint.staleIfError ??
+      config.defaultStaleIfErrorSeconds,
   };
 }
 

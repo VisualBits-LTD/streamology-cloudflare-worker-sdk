@@ -1,3 +1,4 @@
+import type { RouteSpec } from './routes';
 import type { TileFormat } from './types';
 
 export const TILE_PATH = /^\/api\/v2\/(streams|locations)\/tiles\/(\d+)\/(\d+)\/(\d+)$/;
@@ -35,15 +36,27 @@ export function normalizeQuery(url: URL): string {
 const MAX_KEY_LENGTH = 400; // KV keys are limited to 512 bytes.
 
 /**
- * Cache key = format + normalized path + sorted query. JSON and GeoJSON are
- * cached separately. The token is never an input.
+ * Representation used for a route. Tiles: `format` param, else Accept. Lists: only the streams list
+ * negotiates, and only via `Accept: application/geo+json` (the origin has no `format` param there).
+ * Everything else is JSON, so Accept variations never fragment the cache.
  */
-export async function buildCacheKey(url: URL, accept: string | null): Promise<string> {
-  const format = resolveFormat(url, accept);
+export function resolveRouteFormat(spec: RouteSpec | undefined, url: URL, accept: string | null): TileFormat {
+  if (!spec || spec.kind === 'tile') return resolveFormat(url, accept);
+  return spec.geojsonAccept && accept && /application\/geo\+json/i.test(accept) ? 'geojson' : 'json';
+}
+
+/**
+ * Cache key = prefix + route family + format + normalized path + sorted query. JSON and GeoJSON are
+ * cached separately. The token is never an input; `prefix` is an operator-chosen, non-secret label.
+ */
+export async function buildCacheKey(url: URL, accept: string | null, spec?: RouteSpec, prefix = ''): Promise<string> {
+  const format = resolveRouteFormat(spec, url, accept);
   const query = normalizeQuery(url);
-  const key = `tile:v1:${format}:${normalizePath(url.pathname)}${query ? `?${query}` : ''}`;
+  const family = spec && spec.kind !== 'tile' ? `${spec.kind}:v1` : 'tile:v1';
+  const head = `${prefix ? `${prefix}:` : ''}${family}:${format}:`;
+  const key = `${head}${normalizePath(url.pathname)}${query ? `?${query}` : ''}`;
   if (key.length <= MAX_KEY_LENGTH) return key;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(key));
   const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-  return `tile:v1:${format}:sha256:${hex}`;
+  return `${head}sha256:${hex}`;
 }
