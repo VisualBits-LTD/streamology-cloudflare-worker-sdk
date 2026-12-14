@@ -33,8 +33,8 @@ binding = "TILE_KV"
 # Player mode: cap on previously unseen tokens sent to the origin per second, per isolate.
 # MAX_NEW_TOKENS_PER_SECOND = "20"
 # Route allowlist. Default in origin mode: the five v2 routes below; in player mode also
-# "player.config" and "layouts.list".
-# ENABLED_ROUTES = "streams.tiles,locations.tiles,streams.list,locations.list,clips.list,player.config,layouts.list"
+# "player.config", "streams.status", "streams.detail" and "streams.dvr".
+# ENABLED_ROUTES = "streams.tiles,locations.tiles,streams.list,locations.list,clips.list,player.config,streams.status,streams.detail,streams.dvr"
 # LIST_FRESH_SECONDS = "14400"
 # LIST_STALE_IF_ERROR_SECONDS = "86400"
 # player-config lifetime (default: the origin's max-age, else 60):

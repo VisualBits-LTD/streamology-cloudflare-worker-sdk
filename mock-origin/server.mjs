@@ -1,7 +1,7 @@
 // Tiny local stand-in for the tile API, for exercising the Worker with `wrangler dev`.
 // Not a real implementation of the service: it only mimics the contract the Worker depends on
 // (bearer auth, ETag / If-None-Match, X-Tile-Freshness on tiles, JSON vs GeoJSON), plus the v2 list
-// endpoints (streams, locations, clips), `GET /api/v2/player-config` and `GET /api/v1/streaming/layouts`.
+// endpoints (streams, locations, clips), `GET /api/v2/player-config` and the live stream reads (`/streams/status`, `/streams/{id}`, `/streams/{id}/dvr`).
 //
 //   node mock-origin/server.mjs
 //   MOCK_PORT=8790 MOCK_TOKENS=local-dev-token,second-dev-token MOCK_FRESHNESS="max-age=30, stale-if-error=300" node mock-origin/server.mjs
@@ -23,7 +23,7 @@ const slowMs = Number(process.env.MOCK_SLOW_MS ?? 8000);
 
 const LIST = /^\/api\/v2\/(streams|locations|clips)$/;
 const PLAYER_CONFIG = '/api/v2/player-config';
-const LAYOUTS = '/api/v1/streaming/layouts';
+const LIVE = /^\/api\/v2\/streams\/(status|[0-9a-f]{32}(\/dvr)?)$/;
 const TILE = /^\/api\/v2\/(streams|locations)\/tiles\/(\d+)\/(\d+)\/(\d+)$/;
 
 let version = 1;
@@ -64,9 +64,9 @@ createServer(async (req, res) => {
 
   const listMatch = LIST.exec(url.pathname);
   const isConfig = url.pathname === PLAYER_CONFIG;
-  const isLayouts = url.pathname === LAYOUTS;
+  const isLive = LIVE.test(url.pathname);
   const match = TILE.exec(url.pathname);
-  if (req.method !== 'GET' || !(match || listMatch || isConfig || isLayouts)) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
+  if (req.method !== 'GET' || !(match || listMatch || isConfig || isLive)) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
 
   stats.total++;
   const caller = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
@@ -98,14 +98,16 @@ createServer(async (req, res) => {
     return send(res, 200, body, { ...headers, 'Content-Type': 'application/json' });
   }
 
-  // v1 layouts: `public, max-age=300`, no ETag.
-  if (isLayouts) {
+  // Live reads: small bodies with an ETag, no cache lifetime (the Worker must not store them).
+  if (isLive) {
+    const body = JSON.stringify({ data: { status: 'online', urls: { hls: 'https://cdn.example/live.m3u8?sig=mock' }, version } });
+    const etag = etagFor(body);
+    if ((req.headers['if-none-match'] ?? '').split(',').map((t) => t.trim()).includes(etag)) {
+      stats.notModified304++;
+      return send(res, 304, null, { ETag: etag });
+    }
     stats.ok200++;
-    return send(res, 200, JSON.stringify([{ id: 1, name: 'Grid', layout: {}, default: true, version }]), {
-      'Content-Type': 'application/json',
-      'Cache-Control': 'public, max-age=300',
-      Vary: 'Authorization, Accept',
-    });
+    return send(res, 200, body, { 'Content-Type': 'application/json', ETag: etag });
   }
 
   // Lists mimic the real v2 lists: no X-Tile-Freshness, strong ETag, `{data, meta}` body, GeoJSON only for

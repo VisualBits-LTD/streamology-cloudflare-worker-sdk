@@ -11,9 +11,12 @@ export type RouteId =
   | 'locations.list'
   | 'clips.list'
   | 'player.config'
-  | 'layouts.list';
+  | 'streams.status'
+  | 'streams.detail'
+  | 'streams.dvr';
 
-export type RouteKind = 'tile' | 'list' | 'config';
+/** `live` routes carry live status and signed playback URLs: forwarded per request, never stored or served stale. */
+export type RouteKind = 'tile' | 'list' | 'config' | 'live';
 
 export interface RouteSpec {
   id: RouteId;
@@ -21,6 +24,13 @@ export interface RouteSpec {
   pattern: RegExp;
   /** Query parameters the origin documents for this route. Lists reject everything else. */
   allowedParams?: (name: string) => boolean;
+  /**
+   * Strict form of the path. `pattern` is deliberately loose (any one segment where an id goes) so a malformed id
+   * is a 400 with the same shape as a bad query parameter, not an indistinguishable 404.
+   */
+  validPath?: RegExp;
+  /** Overrides the default cap on query parameters (bulk reads send one `names[]` per stream). */
+  maxParams?: number;
   /** Per-parameter value check for parameters that are only partly safe to cache. */
   allowedValue?: (name: string, value: string) => boolean;
   /** The origin picks GeoJSON from `Accept: application/geo+json`. */
@@ -33,6 +43,8 @@ export interface RouteSpec {
   honourCacheControl?: boolean;
 }
 
+/** Stream names are 32 hex characters. */
+const STREAM_ID = /^[0-9a-f]{32}$/i;
 const PAGING = ['page', 'results'];
 const TAGS = (name: string) => /^tags(\[\d*\])?$/.test(name);
 const names = (...list: string[]) => {
@@ -86,15 +98,33 @@ export const ROUTES: readonly RouteSpec[] = [
     playerModeOnly: true,
     honourCacheControl: true,
   },
-  // v1 layouts read: sends `public, max-age=N` and no ETag, so it is stored without one.
+  // Live reads for playback. Only meaningful with the player's own token, and never cached (see `live` kind).
+  // Order matters: `status` must match before the generic stream-id pattern.
   {
-    id: 'layouts.list',
-    kind: 'list',
-    pattern: /^\/api\/v1\/streaming\/layouts$/,
+    id: 'streams.status',
+    kind: 'live',
+    pattern: /^\/api\/v2\/streams\/status$/,
+    // Console caps `names[]` at 100; each value must be a stream id so nothing else is forwarded.
+    allowedParams: (name) => name === 'names[]',
+    allowedValue: (_name, value) => STREAM_ID.test(value),
+    maxParams: 100,
+    playerModeOnly: true,
+  },
+  {
+    id: 'streams.detail',
+    kind: 'live',
+    pattern: /^\/api\/v2\/streams\/[^/]+$/,
+    validPath: /^\/api\/v2\/streams\/[0-9a-f]{32}$/i,
     allowedParams: () => false,
     playerModeOnly: true,
-    requireEtag: false,
-    honourCacheControl: true,
+  },
+  {
+    id: 'streams.dvr',
+    kind: 'live',
+    pattern: /^\/api\/v2\/streams\/[^/]+\/dvr$/,
+    validPath: /^\/api\/v2\/streams\/[0-9a-f]{32}\/dvr$/i,
+    allowedParams: () => false,
+    playerModeOnly: true,
   },
 ];
 
@@ -135,7 +165,7 @@ export function queryAllowed(spec: RouteSpec, url: URL): boolean {
   for (const [name, value] of url.searchParams) {
     // Credential-like params are stripped later, never forwarded, so they are not a reason to reject.
     if (CREDENTIAL_PARAMS.has(name.toLowerCase())) continue;
-    if (++count > MAX_PARAMS || value.length > MAX_VALUE_LENGTH) return false;
+    if (++count > (spec.maxParams ?? MAX_PARAMS) || value.length > MAX_VALUE_LENGTH) return false;
     if (!spec.allowedParams(name)) return false;
     if (spec.allowedValue && !spec.allowedValue(name, value)) return false;
   }

@@ -17,7 +17,9 @@ your visitors' traffic does not turn into origin traffic.
 | `locations.list` | `GET /api/v2/locations` | on |
 | `clips.list` | `GET /api/v2/clips` | on |
 | `player.config` | `GET /api/v2/player-config` | player mode only |
-| `layouts.list` | `GET /api/v1/streaming/layouts` | player mode only |
+| `streams.detail` | `GET /api/v2/streams/{id}` | player mode only, never cached |
+| `streams.dvr` | `GET /api/v2/streams/{id}/dvr` | player mode only, never cached |
+| `streams.status` | `GET /api/v2/streams/status?names[]=...` | player mode only, never cached |
 
 The allowlist is explicit: any other path returns 404 and non-GET returns 405. Narrow or
 widen it with `ENABLED_ROUTES`, a comma-separated list of route ids (for example
@@ -59,12 +61,12 @@ request and never forwards a client's `Authorization`. Content depends on the pr
 - By default the Worker does not authenticate clients: anyone who can reach it can read what its token can
   read. Set the secret `CLIENT_TOKEN` to require `Authorization: Bearer <CLIENT_TOKEN>`, or put your own
   access control in front. Keep that value out of browser code you do not want to expose.
-- `player.config` and `layouts.list` are not served in this mode (404).
+- `player.config` and the live routes (`streams.detail`, `streams.dvr`, `streams.status`) are not served in this mode (404).
 
 **`player`: browsers bring their own token.** A player in a browser holds only its own embed token (a
 read-only credential that is public by design, because it ships in the page) and calls the Worker, which
 **forwards that token** to the origin. `ORIGIN_TOKEN` and `CLIENT_TOKEN` must not be set (the Worker answers
-500 if they are). All seven routes are on by default.
+500 if they are). All nine routes are on by default.
 
 - Requests without a well-formed `Authorization: Bearer <token>` get `401` before any origin call. Tokens in
   the query string are ignored.
@@ -86,9 +88,15 @@ read-only credential that is public by design, because it ships in the page) and
   `project_uuid` / `project_id` in a few likely places and only accepts a well-formed UUID), stores it with the
   entry and exposes it as `proxy.projectUuidFor(token)` for later work. Nothing uses it yet, and there is no
   per-user layout storage.
-- `layouts.list` (`GET /api/v1/streaming/layouts`, no query parameters): the origin sends `public, max-age=N` and
-  no ETag. It is stored without an ETag; the lifetime is the list lifetime (`LIST_FRESH_SECONDS`, else
-  `FRESH_SECONDS`), else the origin's `max-age`, else 4 hours.
+- Live routes (`streams.detail`, `streams.dvr`, `streams.status`) are what a player needs to start playback. Their
+  responses carry live status and short-lived signed playback URLs, so they are **pass-through only**: never read
+  from or written to KV, never coalesced, never served stale (an origin failure is a `502`/`504`), always
+  `Cache-Control: private, no-store`. The caller's token is forwarded; its `If-None-Match` goes to the origin and
+  the origin's `ETag` / `304` come back unchanged. `401`/`403`/`404` and other 4xx are relayed with a generic body.
+  The per-token new-token cap and the origin concurrency cap still apply. `{id}` must be a 32-character hex stream
+  name and `names[]` values must be stream names (at most 100); anything else is `400` before any origin call.
+  Layouts are no longer proxied: they arrive in `data.layouts` of `player.config`, so the v1 `layouts.list` route
+  was removed.
 - Other routes keep their lifetimes (4 hours by default; `X-Tile-Freshness` for tiles).
 
 ### Browser access (CORS)
@@ -105,8 +113,7 @@ adds CORS headers to every response:
   `Access-Control-Max-Age: 3600` on preflights, and `Access-Control-Expose-Headers: ETag, X-Tile-Freshness,
   X-Tile-Cache, Retry-After`. No credentials header is sent.
 - `Vary: Origin` is always set, plus `Authorization, Accept` in player mode.
-- The browser gets the `ETag` and a `304` for a matching `If-None-Match` (when the origin supplied an ETag; layouts
-  have none). Responses are `Cache-Control: private, no-cache`, so browsers revalidate with the Worker each time.
+- The browser gets the `ETag` and a `304` for a matching `If-None-Match` (when the origin supplied an ETag). Responses are `Cache-Control: private, no-cache`, so browsers revalidate with the Worker each time.
   The Worker does not forward `X-Tile-Freshness` to browsers yet, though it is listed as exposed.
 
 ## Setup
@@ -222,11 +229,10 @@ These are not verified and should not be relied on until measured on a real acco
 - Coalescing, backoff, and the concurrency cap are per isolate, not global.
 - Bodies are stored as text; binary tile formats are unsupported.
 - No R2 backend, no purge endpoint.
-- Tile responses are stored even when the origin sends no ETag or `no-store`; list (except layouts) and config responses are not.
+- Tile responses are stored even when the origin sends no ETag or `no-store`; list and config responses are not.
 - Cached lists can be older than the origin's own view by up to the fresh lifetime; there is no purge.
 - Whether 401/403 may ever serve stale data is an open policy question; today it never does.
-- Player mode has not been verified against a real Console: the `player-config` project UUID field name, the
-  v1 layouts response, the accepted token format (16-512 token characters) and the origin's CORS interplay are
+- Player mode has not been verified against a real Console: the `player-config` project UUID field name, the accepted token format (16-512 token characters) and the origin's CORS interplay are
   assumptions.
 - The new-token cap is per isolate, so the effective global rate scales with the number of isolates.
 - The `X-Tile-Freshness` header is a proposal and may change.

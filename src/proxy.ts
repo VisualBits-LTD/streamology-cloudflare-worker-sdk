@@ -167,9 +167,13 @@ export class TileProxy {
       // Origin mode: the client's Authorization is never forwarded; it is only compared with the optional gate token.
       return problem(401, 'unauthorized', { 'WWW-Authenticate': 'Bearer' });
     }
+    if (spec.validPath && !spec.validPath.test(normalizePath(url.pathname))) {
+      return problem(400, 'invalid_path_parameter');
+    }
     if (!queryAllowed(spec, url)) {
       return problem(400, 'unsupported_query_parameter');
     }
+    if (spec.kind === 'live') return this.serveLive(request, url, spec, token!, tokenHash!);
 
     const accept = request.headers.get('Accept');
     const key = await buildCacheKey(url, accept, spec, config.cachePrefix, tokenHash);
@@ -221,6 +225,71 @@ export class TileProxy {
       case 'failed':
         return problem(outcome.status === 0 ? 504 : 502, 'origin_unavailable');
     }
+  }
+
+  /**
+   * Live pass-through (stream detail, DVR, bulk status). These bodies carry live status and short-lived signed
+   * playback URLs, so nothing is read from or written to storage, nothing is coalesced across callers and no stale
+   * copy is ever served: an origin failure is an error, not a cached answer. The player's own token is forwarded
+   * (player mode only), so the origin stays the authority on what that token may see. The browser's
+   * `If-None-Match` goes to the origin and the origin's `ETag` / `304` come straight back, which keeps the
+   * player's own revalidation working without the Worker holding any copy.
+   */
+  private async serveLive(request: Request, url: URL, spec: RouteSpec, token: string, tokenHash: string): Promise<Response> {
+    const { config } = this.deps;
+    // Same junk-token guard as cached routes: an unseen token may only cost the origin a call within the cap.
+    if (!this.knownTokens.has(tokenHash) && !this.admitNewToken(this.now())) {
+      this.log('live', { state: 'NEW_TOKEN_LIMITED' });
+      return problem(429, 'too_many_new_tokens', { 'Retry-After': '1' });
+    }
+    if (this.activeFetches >= config.maxOriginConcurrency) {
+      this.log('live', { state: 'CAPPED' });
+      return problem(503, 'origin_busy', { 'Retry-After': '1' });
+    }
+
+    const target = new URL(normalizePath(url.pathname), ensureSlashless(config.originBaseUrl));
+    target.search = normalizeQuery(url);
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    const clientEtag = request.headers.get('If-None-Match');
+    // Header-safe and bounded; an odd value is simply not forwarded and the caller gets a full response.
+    if (clientEtag && clientEtag.length <= 1024 && /^[\x20-\x7e]+$/.test(clientEtag)) headers['If-None-Match'] = clientEtag;
+
+    let response: Response | undefined;
+    let body = '';
+    this.activeFetches++;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), config.originTimeoutMs);
+    try {
+      response = await (this.deps.fetch ?? fetch)(target.toString(), { method: 'GET', headers, signal: controller.signal });
+      if (response.status !== 304) body = await response.text();
+    } catch {
+      response = undefined;
+    } finally {
+      clearTimeout(timer);
+      this.activeFetches--;
+    }
+
+    const status = response?.status ?? 0;
+    const noStore = { 'Cache-Control': 'private, no-store', 'X-Tile-Cache': 'BYPASS' };
+    if (response && (status === 200 || status === 304)) {
+      this.markKnown(tokenHash);
+      const out: Record<string, string> = { ...noStore };
+      const etag = response.headers.get('ETag');
+      if (etag) out.ETag = etag;
+      if (status === 304) return new Response(null, { status, headers: out });
+      out['Content-Type'] = response.headers.get('Content-Type') ?? 'application/json';
+      return new Response(body, { status, headers: out });
+    }
+    // Anything that is not a success or a client error (including unexpected 2xx/3xx) is not relayable.
+    if (status === 0 || status >= 500 || status < 400) {
+      this.log('live', { state: 'ORIGIN_ERROR', status });
+      return problem(status === 0 ? 504 : 502, 'origin_unavailable', noStore);
+    }
+    // 4xx (401/403/404/429...): relayed, never stored. A rejected token is forgotten so it is rate limited again.
+    this.log('live', { state: 'ORIGIN_REJECTED', status });
+    if (status === 401 || status === 403) this.knownTokens.delete(tokenHash);
+    const rejected = toPassthrough(response!, body, true);
+    return new Response(rejected.body, { status: rejected.status, headers: { ...rejected.headers, ...noStore } });
   }
 
   /** Admits at most `maxNewTokensPerSecond` previously unseen tokens per wall-clock second in this isolate. */

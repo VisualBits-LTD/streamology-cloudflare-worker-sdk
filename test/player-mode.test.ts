@@ -114,7 +114,7 @@ describe('player mode: token handling', () => {
   });
 });
 
-describe('player mode: player-config and layouts', () => {
+describe('player mode: player-config', () => {
   it('uses 60s by default, honours origin max-age, never serves stale', async () => {
     let n = 0;
     const t = setup((c) => (++n === 1 ? perToken(c) : new Response('x', { status: 503 })), { config: cfg() });
@@ -154,20 +154,10 @@ describe('player mode: player-config and layouts', () => {
     expect(res.status).toBe(304);
   });
 
-  it('caches v1 layouts without an ETag using the origin max-age', async () => {
-    const t = setup(() => new Response('[{"id":1}]', { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } }), { config: cfg() });
-    const url = `${W}/api/v1/streaming/layouts`;
-    expect((await t.get(url, bearer(TOKEN_A))).headers.get('X-Tile-Cache')).toBe('MISS');
-    t.clock.t += 299_000;
-    expect((await t.get(url, bearer(TOKEN_A))).headers.get('X-Tile-Cache')).toBe('FRESH');
-    t.clock.t += 2_000;
-    expect((await t.get(url, bearer(TOKEN_A))).headers.get('X-Tile-Cache')).toBe('REPLACED');
-  });
-
-  it('layouts default to the 4h list lifetime when the origin gives no hint', async () => {
-    const t = setup(() => new Response('[]'), { config: cfg() });
-    await t.get(`${W}/api/v1/streaming/layouts`, bearer(TOKEN_A));
-    expect([...t.storage.map.values()][0]!.expiresAt - t.clock.t).toBe(14_400_000);
+  it('no longer serves the v1 layouts route', async () => {
+    const t = setup(perToken, { config: cfg() });
+    expect((await t.get(`${W}/api/v1/streaming/layouts`, bearer(TOKEN_A))).status).toBe(404);
+    expect(t.origin.calls).toHaveLength(0);
   });
 });
 
@@ -215,5 +205,82 @@ describe('CORS', () => {
     const t = setup(perToken, { config: cfg({ allowedOrigins: ['*'] }) });
     const res = await t.get(CFG, { ...bearer(TOKEN_A), Origin: 'https://any.example' });
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe('*');
+  });
+});
+
+describe('player mode: live pass-through routes', () => {
+  const ID = '0123456789abcdef0123456789abcdef';
+  const DETAIL = `${W}/api/v2/streams/${ID}`;
+  const DVR = `${DETAIL}/dvr`;
+  const STATUS = `${W}/api/v2/streams/status`;
+  const live = (call: { headers: Record<string, string> }) =>
+    call.headers['If-None-Match'] === '"d1"'
+      ? new Response(null, { status: 304, headers: { ETag: '"d1"' } })
+      : new Response('{"data":{"urls":{"hls":"https://cdn/x?sig=1"}}}', { headers: { 'Content-Type': 'application/json', ETag: '"d1"', 'Cache-Control': 'max-age=600' } });
+
+  it('forwards the caller token and relays the body, never touching storage', async () => {
+    const t = setup(live, { config: cfg() });
+    for (const url of [DETAIL, DVR, `${STATUS}?names[]=${ID}`]) {
+      const res = await t.get(url, bearer(TOKEN_A));
+      expect(res.status).toBe(200);
+      expect(await res.text()).toContain('sig=1');
+      expect(res.headers.get('Cache-Control')).toBe('private, no-store');
+    }
+    expect(t.origin.calls.map((c) => c.headers.Authorization)).toEqual(Array(3).fill(`Bearer ${TOKEN_A}`));
+    expect(t.origin.calls[2]!.url).toContain(ID);
+    expect(t.storage.map.size).toBe(0);
+  });
+
+  it('passes ETag, If-None-Match and 304 through, and always asks the origin', async () => {
+    const t = setup(live, { config: cfg() });
+    const first = await t.get(DETAIL, bearer(TOKEN_A));
+    expect(first.headers.get('ETag')).toBe('"d1"');
+    const second = await t.get(DETAIL, bearer(TOKEN_A, { 'If-None-Match': '"d1"' }));
+    expect(second.status).toBe(304);
+    expect(second.headers.get('ETag')).toBe('"d1"');
+    expect(t.origin.calls[1]!.headers['If-None-Match']).toBe('"d1"');
+    expect(t.origin.calls).toHaveLength(2);
+    expect(t.storage.map.size).toBe(0);
+  });
+
+  it('never serves stale on origin errors', async () => {
+    let fail = false;
+    const t = setup((c) => (fail ? new Response('x', { status: 503 }) : live(c)), { config: cfg() });
+    expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(200);
+    fail = true;
+    expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(502);
+  });
+
+  it('relays 401/403/404 with a generic body and caches nothing', async () => {
+    for (const status of [401, 403, 404]) {
+      const t = setup(() => new Response('{"secret":"echo"}', { status }), { config: cfg() });
+      const res = await t.get(DETAIL, bearer(TOKEN_A));
+      expect(res.status).toBe(status);
+      expect(await res.text()).not.toContain('echo');
+      expect(t.storage.map.size).toBe(0);
+    }
+  });
+
+  it('rejects malformed ids and unsupported query before any origin call', async () => {
+    const t = setup(live, { config: cfg() });
+    for (const url of [`${W}/api/v2/streams/not-a-stream-id`, `${W}/api/v2/streams/${ID}x/dvr`, `${STATUS}?names[]=nope`, `${DETAIL}?include=token`]) {
+      expect((await t.get(url, bearer(TOKEN_A))).status).toBe(400);
+    }
+    expect(t.origin.calls).toHaveLength(0);
+  });
+
+  it('needs a valid token, applies the new-token cap, and keeps unknown routes 404', async () => {
+    const t = setup(live, { config: cfg({ maxNewTokensPerSecond: 1 }) });
+    expect((await t.get(DETAIL)).status).toBe(401);
+    expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(200);
+    expect((await t.get(DETAIL, bearer(TOKEN_B))).status).toBe(429);
+    for (const path of [`/api/v2/streams/${ID}/embed-token`, `/api/v2/streams/${ID}/dvr/x`, '/api/v2/streams/status/x']) {
+      expect((await t.get(`${W}${path}`, bearer(TOKEN_A))).status).toBe(404);
+    }
+  });
+
+  it('is not served in origin mode', async () => {
+    const t = setup(live);
+    expect((await t.get(DETAIL)).status).toBe(404);
   });
 });

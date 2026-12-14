@@ -140,7 +140,7 @@ describe('route-specific behaviour', () => {
     expect(() => parseEnabledRoutes('streams.lst')).toThrow();
     expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'))).toBeNull();
     expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'), 'player')?.id).toBe('player.config');
-    expect(ROUTES.length).toBe(7);
+    expect(ROUTES.length).toBe(9);
   });
 
   it('prefix separates keys and the token never appears in one', async () => {
