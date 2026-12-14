@@ -170,8 +170,10 @@ describe('CORS', () => {
     const res = await t.proxy.handle(new Request(CFG, { method: 'OPTIONS', headers: { Origin: allowed, 'Access-Control-Request-Method': 'GET' } }));
     expect(res.status).toBe(204);
     expect(res.headers.get('Access-Control-Allow-Origin')).toBe(allowed);
-    expect(res.headers.get('Access-Control-Allow-Headers')).toBe('Authorization, If-None-Match, Accept');
-    expect(res.headers.get('Access-Control-Allow-Methods')).toContain('GET');
+    expect(res.headers.get('Access-Control-Allow-Headers')).toBe(
+      'Authorization, If-None-Match, Accept, Content-Type, X-Viewer-Id, X-Viewer-User',
+    );
+    expect(res.headers.get('Access-Control-Allow-Methods')).toBe('GET, PUT, OPTIONS');
     expect(res.headers.get('Vary')).toContain('Origin');
     expect(t.origin.calls).toHaveLength(0);
   });

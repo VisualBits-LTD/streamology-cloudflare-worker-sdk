@@ -13,10 +13,11 @@ export type RouteId =
   | 'player.config'
   | 'streams.status'
   | 'streams.detail'
-  | 'streams.dvr';
+  | 'streams.dvr'
+  | 'viewer.layouts';
 
 /** `live` routes carry live status and signed playback URLs: forwarded per request, never stored or served stale. */
-export type RouteKind = 'tile' | 'list' | 'config' | 'live';
+export type RouteKind = 'tile' | 'list' | 'config' | 'live' | 'layouts';
 
 export interface RouteSpec {
   id: RouteId;
@@ -123,6 +124,14 @@ export const ROUTES: readonly RouteSpec[] = [
     kind: 'live',
     pattern: /^\/api\/v2\/streams\/[^/]+\/dvr$/,
     validPath: /^\/api\/v2\/streams\/[0-9a-f]{32}\/dvr$/i,
+    allowedParams: () => false,
+    playerModeOnly: true,
+  },
+  // Per-viewer layouts are stored in the Worker's KV and never forwarded to the origin (see layouts.ts).
+  {
+    id: 'viewer.layouts',
+    kind: 'layouts',
+    pattern: /^\/api\/v2\/viewer-layouts$/,
     allowedParams: () => false,
     playerModeOnly: true,
   },

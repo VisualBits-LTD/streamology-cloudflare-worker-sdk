@@ -87,7 +87,7 @@ export function configFromEnv(env: Env): TileConfig {
 let proxy: TileProxy | undefined;
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const mode = authModeFromEnv(env);
     // Player mode forwards each caller's own token, so a server-held token or client gate would be a
     // contradictory setup; refuse it rather than guess which one was meant.
@@ -106,9 +106,11 @@ export default {
       storage: new KvTileStorage(env.TILE_KV),
       config: configFromEnv(env),
       token: env.ORIGIN_TOKEN,
+      // Layouts share the tile namespace; their keys all start with `viewer-layouts:`.
+      layoutKv: env.TILE_KV,
       // Only event names and states are logged; never URLs, headers or the token.
       log: (event, fields) => console.log(JSON.stringify({ event, ...fields })),
     });
-    return proxy.handle(request);
+    return proxy.handle(request, ctx ? (p) => ctx.waitUntil(p) : undefined);
   },
 };

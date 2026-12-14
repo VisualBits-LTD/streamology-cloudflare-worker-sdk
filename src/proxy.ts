@@ -1,6 +1,8 @@
 import { buildCacheKey, hashToken, normalizePath, normalizeQuery, resolveFormat, resolveRouteFormat } from './cache-key';
 import { jitteredLifetimeMs, parseCacheControlMaxAge, parseFreshnessHint, resolveLifetimes } from './freshness';
-import { defaultEnabledRoutes, matchRoute, queryAllowed, type RouteSpec } from './routes';
+import { problem } from './http';
+import { LayoutStore, type LayoutKv } from './layouts';
+import { defaultEnabledRoutes, matchRoute, queryAllowed, ROUTES, type RouteSpec } from './routes';
 import {
   DEFAULT_MAX_NEW_TOKENS_PER_SECOND,
   DEFAULT_PLAYER_CONFIG_FRESH_SECONDS,
@@ -19,6 +21,8 @@ export interface ProxyDeps {
   now?: () => number;
   random?: () => number;
   log?: Logger;
+  /** Player mode: KV for per-viewer layouts. Without it the layouts route is a 404. */
+  layoutKv?: LayoutKv;
 }
 
 type Outcome =
@@ -92,9 +96,11 @@ export class TileProxy {
   // Token hashes the origin has accepted in this isolate, and the project each resolved to. Hashes only.
   private readonly knownTokens = new Map<string, string | undefined>();
   private newTokenWindow = { second: 0, count: 0 };
+  private readonly layouts?: LayoutStore;
 
   constructor(private readonly deps: ProxyDeps) {
     if (this.mode === 'origin' && !deps.token) throw new Error('origin auth mode requires a token');
+    if (deps.layoutKv) this.layouts = new LayoutStore(deps.layoutKv, () => this.now());
   }
 
   private get mode() {
@@ -117,16 +123,20 @@ export class TileProxy {
     this.deps.log?.(event, fields);
   }
 
-  async handle(request: Request): Promise<Response> {
+  async handle(request: Request, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
     const origin = request.headers.get('Origin');
     const allowed = this.deps.config.allowedOrigins ?? [];
     const allowOrigin = origin === null ? undefined : allowed.includes('*') ? '*' : allowed.includes(origin) ? origin : null;
     // A browser Origin that is not on the allowlist is refused outright, so other sites cannot drive traffic.
     if (allowOrigin === null) return this.withCors(problem(403, 'origin_not_allowed'), undefined);
     if (request.method === 'OPTIONS') {
-      return this.withCors(new Response(null, { status: 204, headers: { Allow: 'GET, OPTIONS' } }), allowOrigin, true);
+      return this.withCors(new Response(null, { status: 204, headers: { Allow: this.allowedMethods() } }), allowOrigin, true);
     }
-    return this.withCors(await this.serve(request), allowOrigin);
+    return this.withCors(await this.serve(request, waitUntil), allowOrigin);
+  }
+
+  private allowedMethods(): string {
+    return this.mode === 'player' ? 'GET, PUT, OPTIONS' : 'GET, OPTIONS';
   }
 
   /** CORS plus the Vary list that keeps shared caches from mixing origins or tokens. */
@@ -138,22 +148,29 @@ export class TileProxy {
       headers.set('Access-Control-Allow-Origin', allowOrigin);
       headers.set('Access-Control-Expose-Headers', 'ETag, X-Tile-Freshness, X-Tile-Cache, Retry-After');
       if (preflight) {
-        headers.set('Access-Control-Allow-Methods', 'GET, OPTIONS');
-        headers.set('Access-Control-Allow-Headers', 'Authorization, If-None-Match, Accept');
+        headers.set('Access-Control-Allow-Methods', this.allowedMethods());
+        // The viewer headers and Content-Type only matter to the player-mode layouts route.
+        headers.set(
+          'Access-Control-Allow-Headers',
+          this.mode === 'player'
+            ? 'Authorization, If-None-Match, Accept, Content-Type, X-Viewer-Id, X-Viewer-User'
+            : 'Authorization, If-None-Match, Accept',
+        );
         headers.set('Access-Control-Max-Age', '3600');
       }
     }
     return new Response(res.body, { status: res.status, headers });
   }
 
-  private async serve(request: Request): Promise<Response> {
-    if (request.method !== 'GET') {
-      return problem(405, 'method_not_allowed', { Allow: 'GET, OPTIONS' });
-    }
+  private async serve(request: Request, waitUntil?: (p: Promise<unknown>) => void, forcedSpec?: RouteSpec): Promise<Response> {
     const url = new URL(request.url);
     const { config } = this.deps;
-    const spec = matchRoute(normalizePath(url.pathname), config.enabledRoutes ?? defaultEnabledRoutes(this.mode), this.mode);
-    if (!spec) {
+    const isLayouts = this.layouts !== undefined && /^\/api\/v2\/viewer-layouts$/.test(normalizePath(url.pathname));
+    if (request.method !== 'GET' && !(request.method === 'PUT' && isLayouts)) {
+      return problem(405, 'method_not_allowed', { Allow: this.allowedMethods() });
+    }
+    const spec = forcedSpec ?? matchRoute(normalizePath(url.pathname), config.enabledRoutes ?? defaultEnabledRoutes(this.mode), this.mode);
+    if (!spec || (spec.kind === 'layouts' && !this.layouts)) {
       return problem(404, 'not_found');
     }
     let token: string | undefined;
@@ -173,6 +190,7 @@ export class TileProxy {
     if (!queryAllowed(spec, url)) {
       return problem(400, 'unsupported_query_parameter');
     }
+    if (spec.kind === 'layouts') return this.serveLayouts(request, waitUntil);
     if (spec.kind === 'live') return this.serveLive(request, url, spec, token!, tokenHash!);
 
     const accept = request.headers.get('Accept');
@@ -225,6 +243,30 @@ export class TileProxy {
       case 'failed':
         return problem(outcome.status === 0 ? 504 : 502, 'origin_unavailable');
     }
+  }
+
+  /**
+   * Per-viewer layouts. The token is validated by resolving the project through the normal (cached) player-config
+   * path, so a bad token gets exactly the 401/403 other routes give and the project id never comes from the client.
+   * `forcedSpec` makes this work even if `player.config` was removed from ENABLED_ROUTES.
+   */
+  private async serveLayouts(request: Request, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
+    const configSpec = ROUTES.find((r) => r.id === 'player.config')!;
+    const configUrl = new URL('/api/v2/player-config', request.url);
+    const resolved = await this.serve(
+      new Request(configUrl, { headers: { Authorization: request.headers.get('Authorization')! } }),
+      undefined,
+      configSpec,
+    );
+    if (resolved.status !== 200) {
+      // Auth and origin failures are relayed as they are for any other route; never cache a failure.
+      const headers = new Headers(resolved.headers);
+      headers.set('Cache-Control', 'private, no-store');
+      return new Response(resolved.body, { status: resolved.status, headers });
+    }
+    const projectUuid = extractProjectUuid(await resolved.text());
+    if (!projectUuid) return problem(502, 'project_unresolved', { 'Cache-Control': 'private, no-store' });
+    return this.layouts!.handle(request, projectUuid, waitUntil);
   }
 
   /**
@@ -545,11 +587,4 @@ function recordResponse(record: TileRecord, state: CacheState, clientEtag: strin
     return new Response(null, { status: 304, headers });
   }
   return new Response(record.body, { status: 200, headers });
-}
-
-function problem(status: number, code: string, extra: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify({ type: 'about:blank', status, code }), {
-    status,
-    headers: { 'Content-Type': 'application/problem+json', ...extra },
-  });
 }

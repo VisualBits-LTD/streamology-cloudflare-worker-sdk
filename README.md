@@ -66,7 +66,7 @@ request and never forwards a client's `Authorization`. Content depends on the pr
 **`player`: browsers bring their own token.** A player in a browser holds only its own embed token (a
 read-only credential that is public by design, because it ships in the page) and calls the Worker, which
 **forwards that token** to the origin. `ORIGIN_TOKEN` and `CLIENT_TOKEN` must not be set (the Worker answers
-500 if they are). All nine routes are on by default.
+500 if they are). All ten routes are on by default.
 
 - Requests without a well-formed `Authorization: Bearer <token>` get `401` before any origin call. Tokens in
   the query string are ignored.
@@ -99,6 +99,32 @@ read-only credential that is public by design, because it ships in the page) and
   was removed.
 - Other routes keep their lifetimes (4 hours by default; `X-Tile-Freshness` for tiles).
 
+### Viewer layouts (player mode only)
+
+`GET` and `PUT /api/v2/viewer-layouts` persist a viewer's saved layouts in the Worker's own KV namespace
+(`TILE_KV`, the existing binding; keys start with `viewer-layouts:`). They are never forwarded to the origin.
+The route id is `viewer.layouts`; it is on by default in player mode and a 404 in origin mode.
+
+- **Auth.** The same `Authorization: Bearer <player token>`. The Worker resolves the project through the cached
+  `player-config` path (`data.project_id`), so an invalid token gets the same 401/403 as other routes. A project id
+  from the client is never used.
+- **Identity.** Send exactly one header, otherwise `400`:
+  `X-Viewer-Id` (anonymous id, lowercase hex, 32-64 chars) or `X-Viewer-User` (host-provided string, 1-128 chars).
+  Keys are `viewer-layouts:{project}:a:{id}` and `viewer-layouts:{project}:u:{sha256(user)}`.
+  **Security note:** a `user` id is not signed, so it is guessable: anyone holding the embed token can read or
+  overwrite that user's layouts. Anonymous ids are 128-bit secrets and only as guessable as the id itself.
+- **GET** returns `200 {"data":{"layouts":[...],"updatedAt":<ms epoch>}}`, or `{"layouts":[],"updatedAt":0}` when
+  nothing is stored (nothing is written until a PUT). `Cache-Control: private, no-store`.
+- **PUT** takes `{"layouts":[...]}` (max 32 KB, else `413`; an array of at most 50 objects, else `422`; malformed
+  JSON is `400`), stores it opaquely, sets `updatedAt` to the server time and answers like GET.
+- **Write limit.** One save per 2 seconds per viewer, otherwise `429` with `Retry-After`. It is exact within one
+  isolate; across isolates it relies on the stored `updatedAt`, and KV reads may be cached for up to 60 seconds, so
+  concurrent saves from different locations can briefly exceed it. Reads are eventually consistent for the same
+  reason (a save may not be visible to another location for up to about a minute).
+- **Expiry.** Entries expire 90 days after the last write or renewal. A read renews the expiry at most once per 24
+  hours (in the background); reads inside that window write nothing.
+- No new binding or variable is required. The `PUT` response, CORS preflight and `Allow` header list `GET, PUT, OPTIONS`.
+
 ### Browser access (CORS)
 
 The Worker is called cross-origin from your sites, so it answers `OPTIONS` preflights itself (no origin call) and
@@ -109,7 +135,8 @@ adds CORS headers to every response:
   `403`, with no origin call. (`Origin` is easy to forge outside browsers, so this is a guard against other
   websites, not authentication.)
 - Allowed responses carry `Access-Control-Allow-Origin` (the matching origin, or `*`),
-  `Access-Control-Allow-Headers: Authorization, If-None-Match, Accept`, `Access-Control-Allow-Methods: GET, OPTIONS`,
+  `Access-Control-Allow-Headers: Authorization, If-None-Match, Accept`, `Access-Control-Allow-Methods: GET, OPTIONS`
+  (player mode: `... Accept, Content-Type, X-Viewer-Id, X-Viewer-User` and `GET, PUT, OPTIONS`),
   `Access-Control-Max-Age: 3600` on preflights, and `Access-Control-Expose-Headers: ETag, X-Tile-Freshness,
   X-Tile-Cache, Retry-After`. No credentials header is sent.
 - `Vary: Origin` is always set, plus `Authorization, Accept` in player mode.
