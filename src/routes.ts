@@ -65,7 +65,20 @@ export const ROUTES: readonly RouteSpec[] = [
     // `include` (= syndicated, other projects' streams) and `playlist_eligible` are deliberately absent:
     // the origin serves them uncached, so they are not worth proxying or storing.
     allowedParams: either(
-      names('disabled', 'tag', 'tag_match', 'search', 'location', 'region', 'bbox', 'tile'),
+      names(
+        'enabled',
+        'cdn_enabled',
+        'syndication_enabled',
+        'frame_analysis_enabled',
+        'sort',
+        'tag',
+        'tag_match',
+        'search',
+        'location',
+        'region',
+        'bbox',
+        'tile',
+      ),
       TAGS,
     ),
   },
@@ -73,7 +86,7 @@ export const ROUTES: readonly RouteSpec[] = [
     id: 'locations.list',
     kind: 'list',
     pattern: /^\/api\/v2\/locations$/,
-    allowedParams: names('disabled', 'search'),
+    allowedParams: names('enabled', 'sort', 'search'),
   },
   {
     id: 'clips.list',
@@ -81,7 +94,7 @@ export const ROUTES: readonly RouteSpec[] = [
     pattern: /^\/api\/v2\/clips$/,
     // `include=media` returns short-lived signed URLs and is uncached at the origin, so only `drafts` is allowed.
     // `playlist_eligible` is absent for the same reason as on streams.
-    allowedParams: either(names('stream', 'tag', 'tag_match', 'search', 'from', 'to', 'status', 'include'), TAGS),
+    allowedParams: either(names('stream', 'tag', 'tag_match', 'search', 'sort', 'from', 'to', 'status', 'include'), TAGS),
     allowedValue: (name, value) =>
       name !== 'include' ||
       value
