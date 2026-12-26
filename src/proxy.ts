@@ -54,8 +54,8 @@ const MAX_KNOWN_TOKENS = 10_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
- * Finds a project UUID in a player-config body. The exact field is not final in the origin's contract, so a
- * few likely shapes are accepted; only a well-formed UUID is ever returned.
+ * Finds a project UUID in a `/api/v2/player/config` body. Console returns `data.project_id`, and a few
+ * fallback shapes are accepted defensively; only a well-formed UUID is ever returned.
  */
 export function extractProjectUuid(body: string): string | undefined {
   let doc: unknown;
@@ -108,8 +108,7 @@ export class TileProxy {
   }
 
   /**
-   * Project UUID last seen for a player token via player-config, if this isolate has seen it. Reserved for a
-   * later phase (per-user layouts); nothing in the Worker acts on it yet.
+   * Project UUID last seen for a player token via `/api/v2/player/config`, if this isolate has seen it.
    */
   async projectUuidFor(token: string): Promise<string | undefined> {
     return this.knownTokens.get(await hashToken(token));
@@ -246,13 +245,13 @@ export class TileProxy {
   }
 
   /**
-   * Per-viewer layouts. The token is validated by resolving the project through the normal (cached) player-config
+   * Per-viewer layouts. The token is validated by resolving the project through the normal (cached) `/api/v2/player/config`
    * path, so a bad token gets exactly the 401/403 other routes give and the project id never comes from the client.
    * `forcedSpec` makes this work even if `player.config` was removed from ENABLED_ROUTES.
    */
   private async serveLayouts(request: Request, waitUntil?: (p: Promise<unknown>) => void): Promise<Response> {
     const configSpec = ROUTES.find((r) => r.id === 'player.config')!;
-    const configUrl = new URL('/api/v2/player-config', request.url);
+    const configUrl = new URL('/api/v2/player/config', request.url);
     const resolved = await this.serve(
       new Request(configUrl, { headers: { Authorization: request.headers.get('Authorization')! } }),
       undefined,

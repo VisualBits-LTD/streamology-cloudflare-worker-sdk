@@ -9,21 +9,24 @@ your visitors' traffic does not turn into origin traffic.
 
 ## What it proxies
 
-| Route id | Path | Default |
+| Route id | Path | Mode / Default |
 | --- | --- | --- |
-| `streams.tiles` | `GET /api/v2/streams/tiles/{z}/{x}/{y}` | on |
-| `locations.tiles` | `GET /api/v2/locations/tiles/{z}/{x}/{y}` | on |
-| `streams.list` | `GET /api/v2/streams` | on |
-| `locations.list` | `GET /api/v2/locations` | on |
-| `clips.list` | `GET /api/v2/clips` | on |
-| `player.config` | `GET /api/v2/player-config` | player mode only |
-| `streams.detail` | `GET /api/v2/streams/{id}` | player mode only, never cached |
-| `streams.dvr` | `GET /api/v2/streams/{id}/dvr` | player mode only, never cached |
-| `streams.status` | `GET /api/v2/streams/status?names[]=...` | player mode only, never cached |
+| `streams.tiles` | `GET /api/v2/streams/tiles/{z}/{x}/{y}` | origin mode only |
+| `locations.tiles` | `GET /api/v2/locations/tiles/{z}/{x}/{y}` | origin mode only |
+| `streams.list` | `GET /api/v2/streams` | origin mode only |
+| `locations.list` | `GET /api/v2/locations` | origin mode only |
+| `clips.list` | `GET /api/v2/clips` | origin mode only |
+| `player.config` | `GET /api/v2/player/config` | player mode only |
+| `player.streams.list` | `GET /api/v2/player/streams` | player mode only |
+| `player.locations.list` | `GET /api/v2/player/locations` | player mode only |
+| `player.streams.status` | `GET /api/v2/player/streams/status?names[]=...` | player mode only, never cached |
+| `player.streams.detail` | `GET /api/v2/player/streams/{name}` | player mode only, never cached |
+| `player.streams.dvr` | `GET /api/v2/player/streams/{name}/dvr` | player mode only, never cached |
+| `viewer.layouts` | `GET`/`PUT /api/v2/viewer-layouts` | player mode only, Worker KV |
 
-The allowlist is explicit: any other path returns 404 and non-GET returns 405. Narrow or
+The allowlist is explicit: any other path returns 404 and non-GET (except `PUT /api/v2/viewer-layouts` in player mode) returns 405. Narrow or
 widen it with `ENABLED_ROUTES`, a comma-separated list of route ids (for example
-`ENABLED_ROUTES=streams.list,clips.list`). Unknown ids make the Worker refuse to start.
+`ENABLED_ROUTES=streams.list,clips.list`). Unknown ids make the Worker refuse to start, and routes belonging to the other `AUTH_MODE` still return 404.
 
 ### List endpoints
 
@@ -61,17 +64,19 @@ request and never forwards a client's `Authorization`. Content depends on the pr
 - By default the Worker does not authenticate clients: anyone who can reach it can read what its token can
   read. Set the secret `CLIENT_TOKEN` to require `Authorization: Bearer <CLIENT_TOKEN>`, or put your own
   access control in front. Keep that value out of browser code you do not want to expose.
-- `player.config` and the live routes (`streams.detail`, `streams.dvr`, `streams.status`) are not served in this mode (404).
+- Player-mode routes (`/api/v2/player/*` and `/api/v2/viewer-layouts`) are not served in this mode (404).
 
 **`player`: browsers bring their own token.** A player in a browser holds only its own embed token (a
 read-only credential that is public by design, because it ships in the page) and calls the Worker, which
-**forwards that token** to the origin. `ORIGIN_TOKEN` and `CLIENT_TOKEN` must not be set (the Worker answers
-500 if they are). All ten routes are on by default.
+**forwards that token** to Console's dedicated `/api/v2/player/*` playback endpoints. `ORIGIN_TOKEN` and
+`CLIENT_TOKEN` must not be set (the Worker answers 500 if they are). The seven player-mode routes are on by
+default; origin-mode routes (`/api/v2/streams`, `/api/v2/locations`, `/api/v2/clips`, `/api/v2/*/tiles/*`)
+return 404 in this mode.
 
 - Requests without a well-formed `Authorization: Bearer <token>` get `401` before any origin call. Tokens in
   the query string are ignored.
 - Cache entries are isolated per token. The key contains a SHA-256 of the token (hex, first 128 bits), never
-  the token: `list:v1:t-<hash>:json:/api/v2/locations`. In-flight coalescing is per token as well. A token never
+  the token: `list:v1:t-<hash>:json:/api/v2/player/locations`. In-flight coalescing is per token as well. A token never
   appears in a key, stored record, log line or error body. Origin 4xx bodies are replaced with a generic
   problem document in this mode.
 - Only a `200` from the origin is stored; `401`, `403`, `404` and every other non-200 are relayed and never stored,
@@ -82,22 +87,25 @@ read-only credential that is public by design, because it ships in the page) and
   `player.config`, the list lifetime for lists, which is hours by default). When the origin answers `401`/`403`
   on a refresh, the response is passed through, no stale copy is served, and that token's entry is deleted. Lower
   `LIST_FRESH_SECONDS` if that window is too long for you.
-- `player.config` (`GET /api/v2/player-config`, no query parameters): the player's remote configuration. The
+- `player.config` (`GET /api/v2/player/config`, no query parameters): the player's remote configuration. The
   fresh lifetime is `PLAYER_CONFIG_FRESH_SECONDS` if set, else the origin's `Cache-Control: max-age`, else 60
-  seconds, and it is never served stale. The Worker also parses a project UUID from the response (it looks for
-  `project_uuid` / `project_id` in a few likely places and only accepts a well-formed UUID), stores it with the
-  entry and exposes it as `proxy.projectUuidFor(token)` for later work. Nothing uses it yet, and there is no
-  per-user layout storage.
-- Live routes (`streams.detail`, `streams.dvr`, `streams.status`) are what a player needs to start playback. Their
+  seconds, and it is never served stale. The Worker also parses the project UUID (`data.project_id`, with a few
+  fallback shapes accepted defensively, only accepting a well-formed UUID), stores it with the entry and uses it
+  to key per-viewer layouts in KV.
+- Player list routes (`player.streams.list` at `GET /api/v2/player/streams` and `player.locations.list` at
+  `GET /api/v2/player/locations`): minimal, player-scoped paginated lists (`page` and `results` only, JSON only).
+  They use the same list caching, per-token isolation and ETag revalidation as origin-mode lists.
+- Live routes (`player.streams.detail`, `player.streams.dvr`, `player.streams.status` under `/api/v2/player/streams/*`)
+  are what a player needs to start playback. Their
   responses carry live status and short-lived signed playback URLs, so they are **pass-through only**: never read
   from or written to KV, never coalesced, never served stale (an origin failure is a `502`/`504`), always
   `Cache-Control: private, no-store`. The caller's token is forwarded; its `If-None-Match` goes to the origin and
   the origin's `ETag` / `304` come back unchanged. `401`/`403`/`404` and other 4xx are relayed with a generic body.
-  The per-token new-token cap and the origin concurrency cap still apply. `{id}` must be a 32-character hex stream
+  The per-token new-token cap and the origin concurrency cap still apply. `{name}` must be a 32-character hex stream
   name and `names[]` values must be stream names (at most 100); anything else is `400` before any origin call.
   Layouts are no longer proxied: they arrive in `data.layouts` of `player.config`, so the v1 `layouts.list` route
   was removed.
-- Other routes keep their lifetimes (4 hours by default; `X-Tile-Freshness` for tiles).
+- Other routes keep their lifetimes (4 hours by default for list routes).
 
 ### Viewer layouts (player mode only)
 
@@ -106,7 +114,7 @@ read-only credential that is public by design, because it ships in the page) and
 The route id is `viewer.layouts`; it is on by default in player mode and a 404 in origin mode.
 
 - **Auth.** The same `Authorization: Bearer <player token>`. The Worker resolves the project through the cached
-  `player-config` path (`data.project_id`), so an invalid token gets the same 401/403 as other routes. A project id
+  `/api/v2/player/config` path (`data.project_id`), so an invalid token gets the same 401/403 as other routes. A project id
   from the client is never used.
 - **Identity.** Send exactly one header, otherwise `400`:
   `X-Viewer-Id` (anonymous id, lowercase hex, 32-64 chars) or `X-Viewer-User` (host-provided string, 1-128 chars).
@@ -222,7 +230,7 @@ curl -i http://localhost:8787/api/v2/streams/tiles/3/1/2   # wrangler serves on 
 Mock options: `MOCK_PORT`, `MOCK_TOKENS` (or `MOCK_TOKEN`), `MOCK_FRESHNESS`, `MOCK_SLOW_MS`. Admin endpoints:
 `POST /__admin/bump` (new ETag), `POST /__admin/mode?m=ok|500|429|slow|drop`,
 `GET /__admin/stats`, `POST /__admin/reset`. `MOCK_TOKENS` takes a comma-separated list (each token is a
-different player for `player-config`). For player mode run `npx wrangler dev --var ORIGIN_BASE_URL:http://127.0.0.1:8790
+different player for `/api/v2/player/config`). For player mode run `npx wrangler dev --var ORIGIN_BASE_URL:http://127.0.0.1:8790
 --var AUTH_MODE:player` without `ORIGIN_TOKEN` in `.dev.vars` and send `Authorization: Bearer local-dev-token`. To target a local Console instead, set
 `ORIGIN_BASE_URL` to its URL and `ORIGIN_TOKEN` to a token it issued.
 
@@ -259,7 +267,7 @@ These are not verified and should not be relied on until measured on a real acco
 - Tile responses are stored even when the origin sends no ETag or `no-store`; list and config responses are not.
 - Cached lists can be older than the origin's own view by up to the fresh lifetime; there is no purge.
 - Whether 401/403 may ever serve stale data is an open policy question; today it never does.
-- Player mode has not been verified against a real Console: the `player-config` project UUID field name, the accepted token format (16-512 token characters) and the origin's CORS interplay are
+- Player mode has not been verified against a real Console: the accepted token format (16-512 token characters) and the origin's CORS interplay are
   assumptions.
 - The new-token cap is per isolate, so the effective global rate scales with the number of isolates.
 - The `X-Tile-Freshness` header is a proposal and may change.

@@ -37,7 +37,7 @@ export interface Env {
   ENABLED_ROUTES?: string;
   LIST_FRESH_SECONDS?: string;
   LIST_STALE_IF_ERROR_SECONDS?: string;
-  /** player-config lifetime; default is the origin's max-age, else 60. */
+  /** `/api/v2/player/config` lifetime; default is the origin's max-age, else 60. */
   PLAYER_CONFIG_FRESH_SECONDS?: string;
   /** Non-secret key label; change it when ORIGIN_TOKEN is switched to another project. */
   CACHE_PREFIX?: string;

@@ -10,7 +10,7 @@ afterEach(() => vi.restoreAllMocks());
 describe('auth mode configuration', () => {
   it('refuses player mode alongside a server-held token, and unknown modes', async () => {
     for (const AUTH_MODE of ['player', 'bogus']) {
-      const res = await worker.fetch(new Request('https://worker.test/api/v2/player-config'), { ...workerEnv, AUTH_MODE });
+      const res = await worker.fetch(new Request('https://worker.test/api/v2/player/config'), { ...workerEnv, AUTH_MODE });
       expect(res.status).toBe(500);
     }
   });

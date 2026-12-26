@@ -8,7 +8,7 @@ export interface TileRecord {
   fetchedAt: number;
   expiresAt: number;
   staleUntil: number;
-  /** Project UUID parsed from a player-config response (never a credential). Kept for a later phase. */
+  /** Project UUID parsed from a `/api/v2/player/config` response (never a credential). */
   projectUuid?: string;
 }
 
@@ -49,7 +49,7 @@ export interface TileConfig {
   /** List-route overrides; they win over `freshSeconds` / `staleIfErrorSeconds` and the origin hint. */
   listFreshSeconds?: number;
   listStaleIfErrorSeconds?: number;
-  /** player-config lifetime override in seconds. Else the origin's `max-age`, else 60. Never served stale. */
+  /** `/api/v2/player/config` lifetime override in seconds. Else the origin's `max-age`, else 60. Never served stale. */
   playerConfigFreshSeconds?: number;
   /** Default `origin`. */
   authMode?: AuthMode;

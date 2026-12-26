@@ -61,6 +61,7 @@ describe('viewer layouts', () => {
     const layouts = [{ id: 'one', anything: [1, 2] }];
     const saved = await t.put(layouts);
     expect(saved.status).toBe(200);
+    expect(t.origin.calls[0]!.url).toBe('https://origin.example.com/api/v2/player/config');
     expect(saved.headers.get('Cache-Control')).toBe('private, no-store');
     const { data } = (await saved.json()) as { data: { updatedAt: number } };
     expect(data.updatedAt).toBe(t.clock.t);

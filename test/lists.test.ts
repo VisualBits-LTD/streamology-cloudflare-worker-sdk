@@ -127,20 +127,39 @@ describe('route-specific behaviour', () => {
 
   it('enforces the allowlist: other paths 404, disabled routes 404', async () => {
     const t = setup(() => listResponse(), { config: { enabledRoutes: parseEnabledRoutes('streams.list') } });
-    for (const u of ['/api/v2/streams/12', '/api/v2/clips', '/api/v2/locations', '/api/v2/streams/tiles/1/1/1', '/api/v2/player', '/api/v2/player-config', '/api/v1/streams']) {
+    for (const u of [
+      '/api/v2/streams/12',
+      '/api/v2/clips',
+      '/api/v2/locations',
+      '/api/v2/streams/tiles/1/1/1',
+      '/api/v2/player',
+      '/api/v2/player-config',
+      '/api/v2/player/config',
+      '/api/v2/player/streams',
+      '/api/v2/player/locations',
+      '/api/v1/streams',
+    ]) {
       expect((await t.get(W + u)).status).toBe(404);
     }
     expect((await t.get(`${W}/api/v2/streams`)).status).toBe(200);
     expect(t.origin.calls).toHaveLength(1);
   });
 
-  it('parses ENABLED_ROUTES strictly; /api/v2/player is gone and player-only routes need player mode', () => {
-    expect(matchRoute('/api/v2/player', parseEnabledRoutes(undefined, 'player'), 'player')).toBeNull();
+  it('parses ENABLED_ROUTES strictly; partitions origin vs player routes', () => {
+    const playerRoutes = parseEnabledRoutes(undefined, 'player');
+    const originRoutes = parseEnabledRoutes(undefined, 'origin');
+    expect(matchRoute('/api/v2/player', playerRoutes, 'player')).toBeNull();
+    expect(matchRoute('/api/v2/player-config', playerRoutes, 'player')).toBeNull();
     expect(() => parseEnabledRoutes('player')).toThrow();
     expect(() => parseEnabledRoutes('streams.lst')).toThrow();
-    expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'))).toBeNull();
-    expect(matchRoute('/api/v2/player-config', parseEnabledRoutes(undefined, 'player'), 'player')?.id).toBe('player.config');
-    expect(ROUTES.length).toBe(10);
+    // Player routes are only active in player mode; origin routes are only active in origin mode.
+    expect(matchRoute('/api/v2/player/config', playerRoutes, 'origin')).toBeNull();
+    expect(matchRoute('/api/v2/player/config', playerRoutes, 'player')?.id).toBe('player.config');
+    expect(matchRoute('/api/v2/player/streams', playerRoutes, 'player')?.id).toBe('player.streams.list');
+    expect(matchRoute('/api/v2/player/locations', playerRoutes, 'player')?.id).toBe('player.locations.list');
+    expect(matchRoute('/api/v2/streams', originRoutes, 'player')).toBeNull();
+    expect(matchRoute('/api/v2/streams', originRoutes, 'origin')?.id).toBe('streams.list');
+    expect(ROUTES.length).toBe(12);
   });
 
   it('prefix separates keys and the token never appears in one', async () => {

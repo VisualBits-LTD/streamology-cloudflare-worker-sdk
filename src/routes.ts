@@ -11,9 +11,11 @@ export type RouteId =
   | 'locations.list'
   | 'clips.list'
   | 'player.config'
-  | 'streams.status'
-  | 'streams.detail'
-  | 'streams.dvr'
+  | 'player.streams.list'
+  | 'player.locations.list'
+  | 'player.streams.status'
+  | 'player.streams.detail'
+  | 'player.streams.dvr'
   | 'viewer.layouts';
 
 /** `live` routes carry live status and signed playback URLs: forwarded per request, never stored or served stale. */
@@ -22,6 +24,8 @@ export type RouteKind = 'tile' | 'list' | 'config' | 'live' | 'layouts';
 export interface RouteSpec {
   id: RouteId;
   kind: RouteKind;
+  /** Which auth mode owns this route; requests in the other mode return 404 before any origin call. */
+  authMode: AuthMode;
   pattern: RegExp;
   /** Query parameters the origin documents for this route. Lists reject everything else. */
   allowedParams?: (name: string) => boolean;
@@ -36,8 +40,6 @@ export interface RouteSpec {
   allowedValue?: (name: string, value: string) => boolean;
   /** The origin picks GeoJSON from `Accept: application/geo+json`. */
   geojsonAccept?: boolean;
-  /** Only served in `player` auth mode (the route is meaningless with a single server-held token). */
-  playerModeOnly?: boolean;
   /** Lists are stored only with an ETag by default; set false for origins that send none. */
   requireEtag?: boolean;
   /** Take the fresh lifetime from the origin's `Cache-Control: max-age` when no worker override applies. */
@@ -55,11 +57,14 @@ const names = (...list: string[]) => {
 const either = (a: (n: string) => boolean, b: (n: string) => boolean) => (n: string) => a(n) || b(n);
 
 export const ROUTES: readonly RouteSpec[] = [
-  { id: 'streams.tiles', kind: 'tile', pattern: /^\/api\/v2\/streams\/tiles\/\d+\/\d+\/\d+$/ },
-  { id: 'locations.tiles', kind: 'tile', pattern: /^\/api\/v2\/locations\/tiles\/\d+\/\d+\/\d+$/ },
+  // Origin mode routes: server-held project token for public map tiles and project lists.
+  // Console denies `player_embed` tokens on these general v2 routes, so they are origin-mode only.
+  { id: 'streams.tiles', kind: 'tile', authMode: 'origin', pattern: /^\/api\/v2\/streams\/tiles\/\d+\/\d+\/\d+$/ },
+  { id: 'locations.tiles', kind: 'tile', authMode: 'origin', pattern: /^\/api\/v2\/locations\/tiles\/\d+\/\d+\/\d+$/ },
   {
     id: 'streams.list',
     kind: 'list',
+    authMode: 'origin',
     pattern: /^\/api\/v2\/streams$/,
     geojsonAccept: true,
     // `include` (= syndicated, other projects' streams) and `playlist_eligible` are deliberately absent:
@@ -85,12 +90,14 @@ export const ROUTES: readonly RouteSpec[] = [
   {
     id: 'locations.list',
     kind: 'list',
+    authMode: 'origin',
     pattern: /^\/api\/v2\/locations$/,
     allowedParams: names('enabled', 'sort', 'search'),
   },
   {
     id: 'clips.list',
     kind: 'list',
+    authMode: 'origin',
     pattern: /^\/api\/v2\/clips$/,
     // `include=media` returns short-lived signed URLs and is uncached at the origin, so only `drafts` is allowed.
     // `playlist_eligible` is absent for the same reason as on streams.
@@ -103,58 +110,74 @@ export const ROUTES: readonly RouteSpec[] = [
         .filter(Boolean)
         .every((v) => v === 'drafts'),
   },
+  // Player mode routes: dedicated `/api/v2/player/*` Console endpoints scoped to the caller's embed token.
   // The player's own remote configuration; Console sends `private, max-age=60` and an ETag.
   {
     id: 'player.config',
     kind: 'config',
-    pattern: /^\/api\/v2\/player-config$/,
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/config$/,
     allowedParams: () => false,
-    playerModeOnly: true,
     honourCacheControl: true,
+  },
+  // Minimal paginated stream and location collections scoped to the bound player; JSON only (`page`, `results`).
+  {
+    id: 'player.streams.list',
+    kind: 'list',
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/streams$/,
+    allowedParams: names(),
+  },
+  {
+    id: 'player.locations.list',
+    kind: 'list',
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/locations$/,
+    allowedParams: names(),
   },
   // Live reads for playback. Only meaningful with the player's own token, and never cached (see `live` kind).
   // Order matters: `status` must match before the generic stream-id pattern.
   {
-    id: 'streams.status',
+    id: 'player.streams.status',
     kind: 'live',
-    pattern: /^\/api\/v2\/streams\/status$/,
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/streams\/status$/,
     // Console caps `names[]` at 100; each value must be a stream id so nothing else is forwarded.
     allowedParams: (name) => name === 'names[]',
     allowedValue: (_name, value) => STREAM_ID.test(value),
     maxParams: 100,
-    playerModeOnly: true,
   },
   {
-    id: 'streams.detail',
+    id: 'player.streams.detail',
     kind: 'live',
-    pattern: /^\/api\/v2\/streams\/[^/]+$/,
-    validPath: /^\/api\/v2\/streams\/[0-9a-f]{32}$/i,
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/streams\/[^/]+$/,
+    validPath: /^\/api\/v2\/player\/streams\/[0-9a-f]{32}$/i,
     allowedParams: () => false,
-    playerModeOnly: true,
   },
   {
-    id: 'streams.dvr',
+    id: 'player.streams.dvr',
     kind: 'live',
-    pattern: /^\/api\/v2\/streams\/[^/]+\/dvr$/,
-    validPath: /^\/api\/v2\/streams\/[0-9a-f]{32}\/dvr$/i,
+    authMode: 'player',
+    pattern: /^\/api\/v2\/player\/streams\/[^/]+\/dvr$/,
+    validPath: /^\/api\/v2\/player\/streams\/[0-9a-f]{32}\/dvr$/i,
     allowedParams: () => false,
-    playerModeOnly: true,
   },
   // Per-viewer layouts are stored in the Worker's KV and never forwarded to the origin (see layouts.ts).
   {
     id: 'viewer.layouts',
     kind: 'layouts',
+    authMode: 'player',
     pattern: /^\/api\/v2\/viewer-layouts$/,
     allowedParams: () => false,
-    playerModeOnly: true,
   },
 ];
 
 export const ALL_ROUTE_IDS: readonly RouteId[] = ROUTES.map((r) => r.id);
 
-/** Routes served when `ENABLED_ROUTES` is unset: player-only routes are on only in player mode. */
+/** Routes served when `ENABLED_ROUTES` is unset: each auth mode enables its own routes only. */
 export function defaultEnabledRoutes(mode: AuthMode = 'origin'): ReadonlySet<RouteId> {
-  return new Set(ROUTES.filter((r) => mode === 'player' || !r.playerModeOnly).map((r) => r.id));
+  return new Set(ROUTES.filter((r) => r.authMode === mode).map((r) => r.id));
 }
 
 export const DEFAULT_ENABLED_ROUTES: ReadonlySet<RouteId> = defaultEnabledRoutes('origin');
@@ -173,7 +196,7 @@ export function parseEnabledRoutes(value: string | undefined, mode: AuthMode = '
 }
 
 export function matchRoute(pathname: string, enabled: ReadonlySet<RouteId>, mode: AuthMode = 'origin'): RouteSpec | null {
-  return ROUTES.find((r) => enabled.has(r.id) && (mode === 'player' || !r.playerModeOnly) && r.pattern.test(pathname)) ?? null;
+  return ROUTES.find((r) => enabled.has(r.id) && r.authMode === mode && r.pattern.test(pathname)) ?? null;
 }
 
 const CREDENTIAL_PARAMS = new Set(['token', 'access_token', 'api_key', 'apikey', 'key', 'authorization']);
