@@ -235,6 +235,66 @@ describe('CORS', () => {
   });
 });
 
+describe('player mode: cached stream detail route', () => {
+  const ID = '0123456789abcdef0123456789abcdef';
+  const DETAIL = `${W}/api/v2/player/streams/${ID}`;
+  const detailOrigin = (call: { headers: Record<string, string> }) => {
+    const label = call.headers.Authorization === `Bearer ${TOKEN_A}` ? 'd-A' : 'd-B';
+    const tag = `"${label}"`;
+    if (call.headers['If-None-Match'] === tag) {
+      return new Response(null, { status: 304, headers: { ETag: tag, 'Cache-Control': 'private, max-age=300' } });
+    }
+    return new Response(JSON.stringify({ data: { name: ID, urls: { hls: `https://cdn/${label}` } } }), {
+      headers: { 'Content-Type': 'application/json', ETag: tag, 'Cache-Control': 'private, max-age=300' },
+    });
+  };
+
+  it('caches stream detail per token in KV, honors origin max-age, and revalidates with 304', async () => {
+    const t = setup(detailOrigin, { config: cfg({ jitterRatio: 0 }) });
+    const first = await t.get(DETAIL, bearer(TOKEN_A));
+    expect(first.status).toBe(200);
+    expect(first.headers.get('X-Tile-Cache')).toBe('MISS');
+    expect(await first.text()).toContain('https://cdn/d-A');
+
+    // Second viewer with the same embed token hits KV without calling Console.
+    const second = await t.get(DETAIL, bearer(TOKEN_A));
+    expect(second.status).toBe(200);
+    expect(second.headers.get('X-Tile-Cache')).toBe('FRESH');
+    expect(t.origin.calls).toHaveLength(1);
+
+    // Different embed token gets an isolated cache key.
+    const other = await t.get(DETAIL, bearer(TOKEN_B));
+    expect(other.status).toBe(200);
+    expect(other.headers.get('X-Tile-Cache')).toBe('MISS');
+    expect(await other.text()).toContain('https://cdn/d-B');
+    expect(t.origin.calls).toHaveLength(2);
+
+    // After the origin's 300s max-age elapses, the Worker revalidates with If-None-Match -> 304.
+    t.clock.advance(301_000);
+    const revalidated = await t.get(DETAIL, bearer(TOKEN_A));
+    expect(revalidated.status).toBe(200);
+    expect(revalidated.headers.get('X-Tile-Cache')).toBe('REVALIDATED');
+    expect(t.origin.calls[2]!.headers['If-None-Match']).toBe('"d-A"');
+  });
+
+  it('does not cache when the origin sends no-store or 4xx', async () => {
+    const tNoStore = setup(
+      () => new Response('{"data":{}}', { headers: { 'Content-Type': 'application/json', ETag: '"ns"', 'Cache-Control': 'private, no-store' } }),
+      { config: cfg() },
+    );
+    expect((await tNoStore.get(DETAIL, bearer(TOKEN_A))).status).toBe(200);
+    expect(tNoStore.storage.map.size).toBe(0);
+
+    for (const status of [401, 403, 404]) {
+      const t = setup(() => new Response('{"secret":"echo"}', { status }), { config: cfg() });
+      const res = await t.get(DETAIL, bearer(TOKEN_A));
+      expect(res.status).toBe(status);
+      expect(await res.text()).not.toContain('echo');
+      expect(t.storage.map.size).toBe(0);
+    }
+  });
+});
+
 describe('player mode: live pass-through routes', () => {
   const ID = '0123456789abcdef0123456789abcdef';
   const DETAIL = `${W}/api/v2/player/streams/${ID}`;
@@ -247,26 +307,25 @@ describe('player mode: live pass-through routes', () => {
 
   it('forwards the caller token and relays the body, never touching storage', async () => {
     const t = setup(live, { config: cfg() });
-    for (const url of [DETAIL, DVR, `${STATUS}?names[]=${ID}`]) {
+    for (const url of [DVR, `${STATUS}?names[]=${ID}`]) {
       const res = await t.get(url, bearer(TOKEN_A));
       expect(res.status).toBe(200);
       expect(await res.text()).toContain('sig=1');
       expect(res.headers.get('Cache-Control')).toBe('private, no-store');
     }
     expect(t.origin.calls.map((c) => c.url)).toEqual([
-      `https://origin.example.com/api/v2/player/streams/${ID}`,
       `https://origin.example.com/api/v2/player/streams/${ID}/dvr`,
       `https://origin.example.com/api/v2/player/streams/status?names%5B%5D=${ID}`,
     ]);
-    expect(t.origin.calls.map((c) => c.headers.Authorization)).toEqual(Array(3).fill(`Bearer ${TOKEN_A}`));
+    expect(t.origin.calls.map((c) => c.headers.Authorization)).toEqual(Array(2).fill(`Bearer ${TOKEN_A}`));
     expect(t.storage.map.size).toBe(0);
   });
 
   it('passes ETag, If-None-Match and 304 through, and always asks the origin', async () => {
     const t = setup(live, { config: cfg() });
-    const first = await t.get(DETAIL, bearer(TOKEN_A));
+    const first = await t.get(DVR, bearer(TOKEN_A));
     expect(first.headers.get('ETag')).toBe('"d1"');
-    const second = await t.get(DETAIL, bearer(TOKEN_A, { 'If-None-Match': '"d1"' }));
+    const second = await t.get(DVR, bearer(TOKEN_A, { 'If-None-Match': '"d1"' }));
     expect(second.status).toBe(304);
     expect(second.headers.get('ETag')).toBe('"d1"');
     expect(t.origin.calls[1]!.headers['If-None-Match']).toBe('"d1"');
@@ -277,15 +336,15 @@ describe('player mode: live pass-through routes', () => {
   it('never serves stale on origin errors', async () => {
     let fail = false;
     const t = setup((c) => (fail ? new Response('x', { status: 503 }) : live(c)), { config: cfg() });
-    expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(200);
+    expect((await t.get(DVR, bearer(TOKEN_A))).status).toBe(200);
     fail = true;
-    expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(502);
+    expect((await t.get(DVR, bearer(TOKEN_A))).status).toBe(502);
   });
 
   it('relays 401/403/404 with a generic body and caches nothing', async () => {
     for (const status of [401, 403, 404]) {
       const t = setup(() => new Response('{"secret":"echo"}', { status }), { config: cfg() });
-      const res = await t.get(DETAIL, bearer(TOKEN_A));
+      const res = await t.get(DVR, bearer(TOKEN_A));
       expect(res.status).toBe(status);
       expect(await res.text()).not.toContain('echo');
       expect(t.storage.map.size).toBe(0);
