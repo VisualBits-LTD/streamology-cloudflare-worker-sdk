@@ -1,0 +1,54 @@
+name = "streamology-cloudflare-worker"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+# Keep variables set in the Cloudflare dashboard (ORIGIN_BASE_URL, AUTH_MODE, ALLOWED_ORIGINS, ...) across deploys.
+keep_vars = true
+workers_dev = false
+preview_urls = false
+
+# No id: wrangler creates and binds this KV namespace on the first deploy.
+# To use an existing one, add its id (`wrangler kv namespace create TILE_KV`).
+# Player-mode viewer layouts (viewer-layouts:* keys) use this same binding; nothing extra to configure.
+[[kv_namespaces]]
+binding = "TILE_KV"
+
+# Required for `npx wrangler preview` PR preview deploys (Cloudflare Workers Builds).
+[previews]
+
+[vars]
+# Required: ORIGIN_BASE_URL (your API base URL). Set it in the Cloudflare dashboard, or here.
+# For local development put it in .dev.vars; use the mock origin, e.g. http://127.0.0.1:8787 (see README).
+# ORIGIN_BASE_URL = "https://api.example.com"
+
+# Optional overrides. When unset the origin's X-Tile-Freshness hint is used,
+# falling back to 14400 (4h) fresh / 86400 (24h) stale-if-error.
+# FRESH_SECONDS = "14400"
+# STALE_IF_ERROR_SECONDS = "86400"
+# JITTER_RATIO = "0.15"
+# ORIGIN_TIMEOUT_MS = "5000"
+# MAX_ORIGIN_CONCURRENCY = "20"
+# BACKOFF_SECONDS = "30"
+# Auth mode: "origin" (default; one server-held ORIGIN_TOKEN) or "player" (each browser sends its own
+# read-only player token and the Worker forwards it; do not set ORIGIN_TOKEN or CLIENT_TOKEN in this mode).
+# AUTH_MODE = "origin"
+# Browser origins allowed to call the Worker, comma-separated, exact match ("*" allows any). Default: none.
+# ALLOWED_ORIGINS = "https://www.example.com,https://app.example.com"
+# Player mode: cap on previously unseen tokens sent to the origin per second, per isolate.
+# MAX_NEW_TOKENS_PER_SECOND = "20"
+# Route allowlist. Defaults by AUTH_MODE:
+#   origin: streams.tiles,locations.tiles,streams.list,locations.list,clips.list
+#   player: player.config,player.streams.list,player.locations.list,player.streams.status,player.streams.detail,player.streams.dvr,viewer.layouts
+# ENABLED_ROUTES = "player.config,player.streams.list,player.locations.list,player.streams.status,player.streams.detail,player.streams.dvr,viewer.layouts"
+# LIST_FRESH_SECONDS = "14400"
+# LIST_STALE_IF_ERROR_SECONDS = "86400"
+# /api/v2/player/config lifetime (default: the origin's max-age, else 60):
+# PLAYER_CONFIG_FRESH_SECONDS = "60"
+# Change when ORIGIN_TOKEN is moved to a different project (or use a new KV namespace):
+# CACHE_PREFIX = "project-a"
+
+# Origin mode only; the token is a secret, never a var:
+#   wrangler secret put ORIGIN_TOKEN
+# Optional gate for clients (origin mode only):
+#   wrangler secret put CLIENT_TOKEN
+# For `wrangler dev`, put ORIGIN_TOKEN=... in an untracked .dev.vars file (origin mode), or AUTH_MODE=player.

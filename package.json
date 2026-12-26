@@ -1,0 +1,22 @@
+{
+  "name": "streamology-cloudflare-worker-sdk",
+  "version": "0.1.0",
+  "description": "Cloudflare Worker that caches and revalidates Streamology v2 tile responses in your own account",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "dev": "wrangler dev",
+    "mock-origin": "node mock-origin/server.mjs"
+  },
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "@cloudflare/workers-types": "^5.20261210.1",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.173.1"
+  },
+  "private": true
+}
