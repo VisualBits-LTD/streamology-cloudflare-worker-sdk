@@ -1,6 +1,6 @@
 /**
  * Per-viewer layout persistence (player mode). Handled entirely in the Worker; nothing is sent to the origin.
- * The project always comes from the validated player token (via player-config), never from the client, and
+ * The project always comes from the validated player token (via `/api/v2/player/config`), never from the client, and
  * layouts are stored opaquely: the Worker enforces size and count limits only.
  */
 import { problem } from './http';

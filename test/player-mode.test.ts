@@ -9,8 +9,9 @@ const TOKEN_A = 'player-token-AAAAAAAAAAAAAAAA';
 const TOKEN_B = 'player-token-BBBBBBBBBBBBBBBB';
 const PROJECT = '0b9f3c1e-7a52-4d0e-8f6b-3c2a1d4e5f60';
 const bearer = (t: string, extra: Record<string, string> = {}) => ({ Authorization: `Bearer ${t}`, ...extra });
-const CFG = `${W}/api/v2/player-config`;
-const LIST = `${W}/api/v2/locations`;
+const CFG = `${W}/api/v2/player/config`;
+const LIST = `${W}/api/v2/player/locations`;
+const STREAMS_LIST = `${W}/api/v2/player/streams`;
 
 const cfg = (extra = {}) => ({ authMode: 'player' as const, enabledRoutes: parseEnabledRoutes(undefined, 'player'), ...extra });
 
@@ -18,7 +19,7 @@ const cfg = (extra = {}) => ({ authMode: 'player' as const, enabledRoutes: parse
 const perToken = (call: { headers: Record<string, string> }) => {
   const token = call.headers.Authorization!.replace('Bearer ', '');
   if (token !== TOKEN_A && token !== TOKEN_B) return new Response('{"echo":"nope"}', { status: 401 });
-  return new Response(JSON.stringify({ data: { owner: token === TOKEN_A ? 'A' : 'B', project_uuid: PROJECT } }), {
+  return new Response(JSON.stringify({ data: { owner: token === TOKEN_A ? 'A' : 'B', project_id: PROJECT } }), {
     headers: { 'Content-Type': 'application/json', ETag: `"e-${token.slice(13, 14)}"`, 'Cache-Control': 'private, max-age=60' },
   });
 };
@@ -101,20 +102,44 @@ describe('player mode: token handling', () => {
     expect(t.origin.calls).toHaveLength(2);
   });
 
-  it('keeps the query allowlist', async () => {
+  it('keeps the query allowlist on player lists and config', async () => {
     const t = setup(perToken, { config: cfg() });
+    expect((await t.get(`${LIST}?page=1&results=50`, bearer(TOKEN_A))).status).toBe(200);
+    expect((await t.get(`${STREAMS_LIST}?page=2&results=25`, bearer(TOKEN_A))).status).toBe(200);
+    expect(t.origin.calls.map((c) => c.url)).toEqual([
+      'https://origin.example.com/api/v2/player/locations?page=1&results=50',
+      'https://origin.example.com/api/v2/player/streams?page=2&results=25',
+    ]);
+    // Player lists only accept pagination params (no general-list filters or unknown params).
     expect((await t.get(`${LIST}?evil=1`, bearer(TOKEN_A))).status).toBe(400);
+    expect((await t.get(`${LIST}?search=harbor`, bearer(TOKEN_A))).status).toBe(400);
+    expect((await t.get(`${STREAMS_LIST}?tag=foo`, bearer(TOKEN_A))).status).toBe(400);
     expect((await t.get(`${CFG}?x=1`, bearer(TOKEN_A))).status).toBe(400);
+    expect(t.origin.calls).toHaveLength(2);
   });
 
-  it('removed /api/v2/player is not found, even when authenticated', async () => {
+  it('rejects retired /api/v2/player-config, management /api/v2/player, and origin-only routes with 404', async () => {
     const t = setup(perToken, { config: cfg() });
-    expect((await t.get(`${W}/api/v2/player`, bearer(TOKEN_A))).status).toBe(404);
+    const id = '0123456789abcdef0123456789abcdef';
+    for (const path of [
+      '/api/v2/player',
+      '/api/v2/player-config',
+      '/api/v2/streams',
+      '/api/v2/locations',
+      '/api/v2/clips',
+      '/api/v2/streams/tiles/3/1/2',
+      '/api/v2/locations/tiles/3/1/2',
+      `/api/v2/streams/${id}`,
+      `/api/v2/streams/${id}/dvr`,
+      '/api/v2/streams/status',
+    ]) {
+      expect((await t.get(`${W}${path}`, bearer(TOKEN_A))).status).toBe(404);
+    }
     expect(t.origin.calls).toHaveLength(0);
   });
 });
 
-describe('player mode: player-config', () => {
+describe('player mode: /api/v2/player/config', () => {
   it('uses 60s by default, honours origin max-age, never serves stale', async () => {
     let n = 0;
     const t = setup((c) => (++n === 1 ? perToken(c) : new Response('x', { status: 503 })), { config: cfg() });
@@ -212,9 +237,9 @@ describe('CORS', () => {
 
 describe('player mode: live pass-through routes', () => {
   const ID = '0123456789abcdef0123456789abcdef';
-  const DETAIL = `${W}/api/v2/streams/${ID}`;
+  const DETAIL = `${W}/api/v2/player/streams/${ID}`;
   const DVR = `${DETAIL}/dvr`;
-  const STATUS = `${W}/api/v2/streams/status`;
+  const STATUS = `${W}/api/v2/player/streams/status`;
   const live = (call: { headers: Record<string, string> }) =>
     call.headers['If-None-Match'] === '"d1"'
       ? new Response(null, { status: 304, headers: { ETag: '"d1"' } })
@@ -228,8 +253,12 @@ describe('player mode: live pass-through routes', () => {
       expect(await res.text()).toContain('sig=1');
       expect(res.headers.get('Cache-Control')).toBe('private, no-store');
     }
+    expect(t.origin.calls.map((c) => c.url)).toEqual([
+      `https://origin.example.com/api/v2/player/streams/${ID}`,
+      `https://origin.example.com/api/v2/player/streams/${ID}/dvr`,
+      `https://origin.example.com/api/v2/player/streams/status?names%5B%5D=${ID}`,
+    ]);
     expect(t.origin.calls.map((c) => c.headers.Authorization)).toEqual(Array(3).fill(`Bearer ${TOKEN_A}`));
-    expect(t.origin.calls[2]!.url).toContain(ID);
     expect(t.storage.map.size).toBe(0);
   });
 
@@ -265,7 +294,12 @@ describe('player mode: live pass-through routes', () => {
 
   it('rejects malformed ids and unsupported query before any origin call', async () => {
     const t = setup(live, { config: cfg() });
-    for (const url of [`${W}/api/v2/streams/not-a-stream-id`, `${W}/api/v2/streams/${ID}x/dvr`, `${STATUS}?names[]=nope`, `${DETAIL}?include=token`]) {
+    for (const url of [
+      `${W}/api/v2/player/streams/not-a-stream-id`,
+      `${W}/api/v2/player/streams/${ID}x/dvr`,
+      `${STATUS}?names[]=nope`,
+      `${DETAIL}?include=token`,
+    ]) {
       expect((await t.get(url, bearer(TOKEN_A))).status).toBe(400);
     }
     expect(t.origin.calls).toHaveLength(0);
@@ -276,13 +310,20 @@ describe('player mode: live pass-through routes', () => {
     expect((await t.get(DETAIL)).status).toBe(401);
     expect((await t.get(DETAIL, bearer(TOKEN_A))).status).toBe(200);
     expect((await t.get(DETAIL, bearer(TOKEN_B))).status).toBe(429);
-    for (const path of [`/api/v2/streams/${ID}/embed-token`, `/api/v2/streams/${ID}/dvr/x`, '/api/v2/streams/status/x']) {
+    for (const path of [
+      `/api/v2/player/streams/${ID}/embed-token`,
+      `/api/v2/player/streams/${ID}/dvr/x`,
+      '/api/v2/player/streams/status/x',
+    ]) {
       expect((await t.get(`${W}${path}`, bearer(TOKEN_A))).status).toBe(404);
     }
   });
 
   it('is not served in origin mode', async () => {
     const t = setup(live);
-    expect((await t.get(DETAIL)).status).toBe(404);
+    for (const url of [CFG, STREAMS_LIST, LIST, DETAIL, DVR, `${STATUS}?names[]=${ID}`]) {
+      expect((await t.get(url)).status).toBe(404);
+    }
+    expect(t.origin.calls).toHaveLength(0);
   });
 });

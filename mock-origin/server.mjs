@@ -1,7 +1,7 @@
 // Tiny local stand-in for the tile API, for exercising the Worker with `wrangler dev`.
 // Not a real implementation of the service: it only mimics the contract the Worker depends on
 // (bearer auth, ETag / If-None-Match, X-Tile-Freshness on tiles, JSON vs GeoJSON), plus the v2 list
-// endpoints (streams, locations, clips), `GET /api/v2/player-config` and the live stream reads (`/streams/status`, `/streams/{id}`, `/streams/{id}/dvr`).
+// endpoints (streams, locations, clips) and the dedicated player playback endpoints under `/api/v2/player/*`.
 //
 //   node mock-origin/server.mjs
 //   MOCK_PORT=8790 MOCK_TOKENS=local-dev-token,second-dev-token MOCK_FRESHNESS="max-age=30, stale-if-error=300" node mock-origin/server.mjs
@@ -22,8 +22,9 @@ const freshness = process.env.MOCK_FRESHNESS ?? 'max-age=30, stale-if-error=300'
 const slowMs = Number(process.env.MOCK_SLOW_MS ?? 8000);
 
 const LIST = /^\/api\/v2\/(streams|locations|clips)$/;
-const PLAYER_CONFIG = '/api/v2/player-config';
-const LIVE = /^\/api\/v2\/streams\/(status|[0-9a-f]{32}(\/dvr)?)$/;
+const PLAYER_LIST = /^\/api\/v2\/player\/(streams|locations)$/;
+const PLAYER_CONFIG = '/api/v2/player/config';
+const LIVE = /^\/api\/v2\/player\/streams\/(status|[0-9a-f]{32}(\/dvr)?)$/;
 const TILE = /^\/api\/v2\/(streams|locations)\/tiles\/(\d+)\/(\d+)\/(\d+)$/;
 
 let version = 1;
@@ -63,10 +64,11 @@ createServer(async (req, res) => {
   }
 
   const listMatch = LIST.exec(url.pathname);
+  const playerListMatch = PLAYER_LIST.exec(url.pathname);
   const isConfig = url.pathname === PLAYER_CONFIG;
   const isLive = LIVE.test(url.pathname);
   const match = TILE.exec(url.pathname);
-  if (req.method !== 'GET' || !(match || listMatch || isConfig || isLive)) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
+  if (req.method !== 'GET' || !(match || listMatch || playerListMatch || isConfig || isLive)) return send(res, 404, '{"status":404}', { 'Content-Type': 'application/problem+json' });
 
   stats.total++;
   const caller = /^Bearer (.+)$/.exec(req.headers.authorization ?? '')?.[1];
@@ -83,10 +85,10 @@ createServer(async (req, res) => {
     return send(res, Number(mode), `{"status":${mode}}`, { 'Content-Type': 'application/problem+json', ...(mode === '429' ? { 'Retry-After': '5' } : {}) });
   }
 
-  // player-config is per token (one "player" per token), with `Cache-Control: private, max-age=60` and a strong ETag.
+  // /api/v2/player/config is per token (one "player" per token), with `Cache-Control: private, max-age=60` and a strong ETag.
   if (isConfig) {
     const body = JSON.stringify({
-      data: { player: { id: playerIndex + 1, name: `Player ${playerIndex + 1}` }, project_uuid: PROJECT_UUID, version, schema_version: 1, config: { theme: playerIndex ? 'dark' : 'mint' } },
+      data: { player: { id: playerIndex + 1, name: `Player ${playerIndex + 1}` }, project_id: PROJECT_UUID, version, schema_version: 1, config: { theme: playerIndex ? 'dark' : 'mint' } },
     });
     const etag = etagFor(`${playerIndex}${body}`);
     const headers = { ETag: etag, 'Cache-Control': 'private, max-age=60', Vary: 'Authorization, Origin' };
@@ -111,12 +113,12 @@ createServer(async (req, res) => {
   }
 
   // Lists mimic the real v2 lists: no X-Tile-Freshness, strong ETag, `{data, meta}` body, GeoJSON only for
-  // streams via Accept, and uncacheable (no ETag) responses for include=syndicated / include=media.
-  if (listMatch) {
-    const kind = listMatch[1];
+  // origin-mode streams via Accept, and uncacheable (no ETag) responses for include=syndicated / include=media.
+  if (listMatch || playerListMatch) {
+    const kind = (listMatch ?? playerListMatch)[1];
     const page = Number(url.searchParams.get('page') ?? 1);
     const per = Number(url.searchParams.get('results') ?? 50);
-    const geo = kind === 'streams' && (req.headers.accept ?? '').includes('application/geo+json');
+    const geo = Boolean(listMatch) && kind === 'streams' && (req.headers.accept ?? '').includes('application/geo+json');
     const items = Array.from({ length: 3 }, (_, i) => ({ id: i + 1 + (page - 1) * per, name: `${kind}-${i + 1}`, version }));
     const body = geo
       ? JSON.stringify({ type: 'FeatureCollection', features: [], meta: { current_page: page, per_page: per, total: 3, last_page: 1 } })

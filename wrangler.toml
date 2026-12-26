@@ -33,12 +33,13 @@ binding = "TILE_KV"
 # ALLOWED_ORIGINS = "https://www.example.com,https://app.example.com"
 # Player mode: cap on previously unseen tokens sent to the origin per second, per isolate.
 # MAX_NEW_TOKENS_PER_SECOND = "20"
-# Route allowlist. Default in origin mode: the five v2 routes below; in player mode also
-# "player.config", "streams.status", "streams.detail", "streams.dvr" and "viewer.layouts".
-# ENABLED_ROUTES = "streams.tiles,locations.tiles,streams.list,locations.list,clips.list,player.config,streams.status,streams.detail,streams.dvr,viewer.layouts"
+# Route allowlist. Defaults by AUTH_MODE:
+#   origin: streams.tiles,locations.tiles,streams.list,locations.list,clips.list
+#   player: player.config,player.streams.list,player.locations.list,player.streams.status,player.streams.detail,player.streams.dvr,viewer.layouts
+# ENABLED_ROUTES = "player.config,player.streams.list,player.locations.list,player.streams.status,player.streams.detail,player.streams.dvr,viewer.layouts"
 # LIST_FRESH_SECONDS = "14400"
 # LIST_STALE_IF_ERROR_SECONDS = "86400"
-# player-config lifetime (default: the origin's max-age, else 60):
+# /api/v2/player/config lifetime (default: the origin's max-age, else 60):
 # PLAYER_CONFIG_FRESH_SECONDS = "60"
 # Change when ORIGIN_TOKEN is moved to a different project (or use a new KV namespace):
 # CACHE_PREFIX = "project-a"
