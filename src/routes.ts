@@ -136,7 +136,7 @@ export const ROUTES: readonly RouteSpec[] = [
     allowedParams: names(),
   },
   // Live reads for playback. Only meaningful with the player's own token, and never cached (see `live` kind).
-  // Order matters: `status` must match before the generic stream-id pattern.
+  // Order matters: `status` must match before `detail`'s generic stream-id pattern.
   {
     id: 'player.streams.status',
     kind: 'live',
@@ -147,13 +147,16 @@ export const ROUTES: readonly RouteSpec[] = [
     allowedValue: (_name, value) => STREAM_ID.test(value),
     maxParams: 100,
   },
+  // Cached playback detail per embed token. Console sends `ETag` and `Cache-Control: private, max-age=300`,
+  // so viewers sharing an embed token hit Worker KV and revalidate via 304 (`no-store` bypasses caching).
   {
     id: 'player.streams.detail',
-    kind: 'live',
+    kind: 'list',
     authMode: 'player',
     pattern: /^\/api\/v2\/player\/streams\/[^/]+$/,
     validPath: /^\/api\/v2\/player\/streams\/[0-9a-f]{32}$/i,
     allowedParams: () => false,
+    honourCacheControl: true,
   },
   {
     id: 'player.streams.dvr',
