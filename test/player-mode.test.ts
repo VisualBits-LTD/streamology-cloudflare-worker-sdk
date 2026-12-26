@@ -270,7 +270,7 @@ describe('player mode: cached stream detail route', () => {
     expect(t.origin.calls).toHaveLength(2);
 
     // After the origin's 300s max-age elapses, the Worker revalidates with If-None-Match -> 304.
-    t.clock.advance(301_000);
+    t.clock.t += 301_000;
     const revalidated = await t.get(DETAIL, bearer(TOKEN_A));
     expect(revalidated.status).toBe(200);
     expect(revalidated.headers.get('X-Tile-Cache')).toBe('REVALIDATED');
